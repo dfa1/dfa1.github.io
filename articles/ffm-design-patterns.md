@@ -18,7 +18,7 @@ itself is well documented. Wrapping a real C library with it is a different prob
 frees it, and when: that part is up to you. These are the patterns I use.*
 
 These are notes toward a design-pattern proposal, not a finished catalog. Some items are known practice with a
-name. Others are rules I kept finding again, with no name yet. So the titles are working labels and may change.
+name. Others are rules I kept running into, with no name yet. So the titles are working labels and may change.
 
 The format of the items is not final. For now, each item has a title that states the rule, an opening that says
 why, an example from real code, and the caveats. Most examples come with the C prototype they bind, copied from
@@ -108,9 +108,9 @@ public class NativeLibrary {
 
 ### Item 1: Prefer a confined arena per operation {#item-1}
 
-Most calls need a few bytes of native memory for one call, and nothing after. The default is usually right: one
-arena, one thread, try-with-resources, and the memory is freed at the closing brace. The smallest example reads a
-zstd frame header: one buffer in, one number out.
+Most calls need a few bytes of native memory for the duration of the call, and nothing after. The default is
+usually right: one arena, one thread, try-with-resources, and the memory is freed at the closing brace. The
+smallest example reads a zstd frame header: one buffer in, one number out.
 
 ```c
 unsigned long long ZSTD_getFrameContentSize(const void* src, size_t srcSize);
@@ -308,7 +308,7 @@ depends on it? The answers fall into three shapes:
 | Shape | Class | Closing it | C++ equivalent |
 |---|---|---|---|
 | unique | `NativeObject` ([Item 4](#item-4)) | frees the pointer exactly once | `std::unique_ptr` |
-| parent | `NativeObjectWithChildren` ([Item 6](#item-6)) | closes every child first, then frees | none |
+| parent | `NativeObjectParent` ([Item 6](#item-6)) | closes every child first, then frees | none |
 | shared | refcounted ([Item 8](#item-8)) | frees when the last owner lets go | `std::shared_ptr` |
 
 The parent shape has no match in the C++ STL or in Rust's standard library. The closest earlier design is Qt's
@@ -485,7 +485,7 @@ LmdbTxn txn = env.beginTxn(EnumSet.of(LmdbEnvFlag.RDONLY));
 LmdbDbi dbi = txn.openDatabase(Set.of());
 txn.get(dbi, "key000042".getBytes(UTF_8));   // fine
 
-env.close();
+env.close();                                 // a plain binding frees the env here; lmdb-ffm now throws
 
 txn.get(dbi, "key000043".getBytes(UTF_8));   // SIGSEGV — mdb_page_search_root+0x2c
 ```
@@ -502,12 +502,12 @@ env.close();
 The early close and the crash are two different call sites, often two different stack traces, sometimes two
 different threads. A rule that lives only in documentation will be broken.
 
-rocksdb-ffm enforces the rule in code. `NativeObjectWithChildren` makes `tryClose` `final`. It walks a set of
-registered children, backed by a `ConcurrentHashMap`, and releases each one. Then it calls the subclass's own
-`tryCloseResource`. A child registers with its parent in its constructor. It unregisters as the first step of its
-own release, so a long-lived parent doesn't collect dead children. Cascading is safe here because a snapshot, an
-iterator or a transaction can be released from any thread, including the one closing the `DB`. LMDB's transactions
-don't allow that; [Item 7](#item-7) covers the alternative.
+rocksdb-ffm enforces the rule in code. `NativeObjectParent` keeps a set of registered children, backed by a
+`ConcurrentHashMap`. Its `tryClose` starts with `releaseChildren()`, which closes every child still registered, and
+only then frees its own pointer. A child registers with its parent as the last step of its constructor. It
+unregisters after its own release, so a long-lived parent doesn't collect dead children. Cascading is safe here
+because a snapshot, an iterator or a transaction can be released from any thread, including the one closing the
+`DB`. LMDB's transactions don't allow that; [Item 7](#item-7) covers the alternative.
 
 Everything built on that base applies the same rule:
 
@@ -534,7 +534,7 @@ to `rocksdb_free` its wrapper. Close the transaction, call `snapshot.sequenceNum
 `Transaction.newIterator` had the same problem: an iterator with no owner at all. The gap showed up while making
 `Transaction` itself a child of its database. Closing the database would now destroy transactions, and with them
 any iterator or snapshot still alive. The fix is the same registration, one level down. The transaction became a
-`NativeObjectWithChildren`, and its iterator and snapshot became its children. **A borrowed object with no owner is
+`NativeObjectParent`, and its iterator and snapshot became its children. **A borrowed object with no owner is
 the bug**, however harmless the method that creates it looks.
 
 **Handed out, not handed over.** The caller creates and closes most children, and the parent's close is the safety
@@ -551,7 +551,7 @@ not to free:
 
 **Sources and examples**
 
-- [`NativeObjectWithChildren`](https://github.com/dfa1/rocksdb-ffm/blob/main/core/src/main/java/io/github/dfa1/rocksdbffm/NativeObjectWithChildren.java), rocksdb-ffm.
+- [`NativeObjectParent`](https://github.com/dfa1/rocksdb-ffm/blob/main/core/src/main/java/io/github/dfa1/rocksdbffm/NativeObjectParent.java) and [`NativeObjectChild`](https://github.com/dfa1/rocksdb-ffm/blob/main/core/src/main/java/io/github/dfa1/rocksdbffm/NativeObjectChild.java), rocksdb-ffm.
 - [`rocksdb_transaction_get_snapshot`](https://github.com/facebook/rocksdb/blob/main/db/c.cc), RocksDB `db/c.cc`: the wrapper is `malloc`'d, but the `rep` it points at belongs to the transaction.
 - [ADR 0009: the database owns its column family handles](https://github.com/dfa1/rocksdb-ffm/blob/main/docs/adr/0009-db-owned-column-family-handles.md), rocksdb-ffm.
 
@@ -818,7 +818,7 @@ inside it, including the order of the frees, is up to this class.
 
 Order matters: **free the native object first, then close the arena.** For a plain `ZSTD_CCtx`, neither resource
 touches the other, so swapping the two lines wouldn't crash. But once the arena backs an upcall stub instead of a
-plain buffer ([Item 10](#item-10)'s comparator), the order matters. The native side can still call the stub while
+plain buffer ([Item 10](#item-10)'s comparator), swapping them can crash. The native side can still call the stub while
 it tears itself down. Closing the arena first pulls the stub away in the middle of that call. Using this order
 everywhere costs nothing when there is no stub. It also saves you from working out the answer for each wrapper that
 has one.
@@ -844,7 +844,7 @@ Two things about the constructor and `tryClose` above:
 
 **Sources and examples**
 
-- [`ZstdCompressStream.tryClose`](https://github.com/dfa1/zstd-ffm/blob/main/zstd/src/main/java/io/github/dfa1/zstd/ZstdCompressStream.java) and [`NativeCall.createOrThrow`](https://github.com/dfa1/zstd-ffm/blob/main/zstd/src/main/java/io/github/dfa1/zstd/NativeCall.java), zstd-ffm.
+- [`ZstdCompressStream.tryClose`](https://github.com/dfa1/zstd-ffm/blob/main/zstd/src/main/java/io/github/dfa1/zstd/ZstdCompressStream.java) and [`NativeCall.createOrThrow`](https://github.com/dfa1/zstd-ffm/blob/main/zstd/src/main/java/io/github/dfa1/zstd/NativeCall.java), zstd-ffm. Simplified above: the real class keeps position cells instead of `ZstdStreamBuffer`, and its constructor already closes itself on a failed setup.
 
 ### Item 10: Scope an upcall stub to the life of the object that uses it {#item-10}
 
@@ -929,8 +929,8 @@ Three rules for any binding's contributing guide:
   }
   ```
 - **C holding the pointer counts for nothing.** The stub works while its arena is open, and only Java decides that.
-  Close an explicit arena, or drop the last Java reference to an auto arena, and the stub is freed, whatever C
-  still holds. Forget this and you get a crash far from the cause.
+  Close an explicit arena, or let an auto arena and every segment from it (the stub included) become
+  unreachable, and the stub is freed, whatever C still holds. Forget this and you get a crash far from the cause.
 - **One stub per instance is cheap to write and expensive in bulk.** `bindTo` above gives each comparator its own
   stub, with its own generated code. That is fine for the few comparators a database has. For something created
   often, use the C idiom instead: one static stub for everyone, plus the `void* state` pointer that the library
@@ -1210,8 +1210,8 @@ the biggest speed win and the biggest blocking risk.
 
 ## Errors {#errors}
 
-Failures cross the Java/C boundary in two directions. C reports a failure to Java ([Item 16](#item-16)). Or Java
-code called by C fails inside a native frame ([Item 17](#item-17)). Each item has one rule, and each rule decides
+Failures cross the Java/C boundary in two directions. Either C reports a failure to Java ([Item 16](#item-16)), or
+Java code called by C fails inside a native frame ([Item 17](#item-17)). Each item has one rule, and each rule decides
 who sees the failure.
 
 ### Item 16: Translate every C error convention at a single boundary {#item-16}
@@ -1219,10 +1219,11 @@ who sees the failure.
 The three libraries report failure in very different ways. The Java answer is the same for all of them.
 
 **RocksDB** uses an out-param: the `char** errptr` in `rocksdb_get` ([Item 2](#item-2)). It is set to a malloc'd
-message on failure and to NULL on success. It is the last parameter of nearly every function in `c.h`.
+message on failure and left untouched on success, so the caller must start it at NULL. An `arena.allocate` slot
+is already zeroed. It is the last parameter of nearly every function in `c.h`.
 
 ```java
-public static void checkError(MemorySegment errHolder) {
+static void checkError(MemorySegment errHolder) {
     MemorySegment errPtr = errHolder.get(ValueLayout.ADDRESS, 0);
     if (!MemorySegment.NULL.equals(errPtr)) {
         throw new RocksDBException(toJavaString(errPtr));   // toJavaString frees it
@@ -1309,7 +1310,7 @@ Related translations belong in the same place:
   `rocksdb_get` returning NULL is a missing key, not an error.
 - **Multiple out-params collapse into one value.** `(value, length, found)` becomes one `byte[]`, or `null`.
 - **errno** is captured with `Linker.Option.captureCallState("errno")` on the raw side, and translated on the
-  public side. Reading it any other way after the downcall is a race. The JVM may make its own syscalls in between.
+  public side. Reading it any other way after the downcall is unreliable. The JVM may make its own syscalls in between.
 
 **Sources and examples**
 
@@ -1394,8 +1395,8 @@ Two decisions hide in that catch block:
 ### Item 18: Let the caller grant native access {#item-18}
 
 `SymbolLookup.libraryLookup`, `reinterpret`, `Linker.upcallStub` and `Linker.downcallHandle` are *restricted*
-methods. Used wrongly, they can crash the JVM. So the JDK only lets a module call them after it has been granted
-native access. Without the grant, the JVM prints a warning today. [JEP 472](https://openjdk.org/jeps/472) says the
+methods. Used wrongly, they can crash the JVM. So the JDK expects a module to be granted native access before it
+calls them. Without the grant, JDK 25 prints a warning on first use. [JEP 472](https://openjdk.org/jeps/472) says the
 plan is to make it an error.
 
 The grant can't come from the library. Whoever starts the JVM makes that decision, so all three READMEs say the
@@ -1538,7 +1539,7 @@ platform, with no native library to link. And it catches a bug in the atomic swa
 would.
 
 **An ownership tree needs one test per edge, against the real library.** The registration rule from [Item
-6](#item-6) lives at every call site that creates a child, not in `NativeObjectWithChildren`. So a unit test of the
+6](#item-6) lives at every call site that creates a child, not in `NativeObjectParent`. So a unit test of the
 base class can't see a child that forgot to register. rocksdb-ffm's `TransactionIsChildOfDbTest` runs the same
 cases on both transaction types:
 
@@ -1605,7 +1606,7 @@ windows-aarch64) ZIG_TARGET="aarch64-windows-gnu"
 ```
 
 The last pair surprised me most: a working Windows `.dll`, export table and all, built on a Linux or macOS runner.
-No MinGW, no Wine, no Windows machine anywhere in the pipeline.
+No separate MinGW install, no Wine, no Windows machine anywhere in the pipeline.
 
 Two things keep that build reproducible:
 
@@ -1626,12 +1627,12 @@ January 2023.
 
 - All three projects run their native builds under [`mlugg/setup-zig`](https://github.com/mlugg/setup-zig) in GitHub Actions. The classifier list is a loop over `-target` strings in one job, not one job per OS.
 - Uber Engineering, [*Bootstrapping Uber's Infrastructure on arm64 with Zig*](https://www.uber.com/us/en/blog/bootstrapping-ubers-infrastructure-on-arm64-with-zig/) (2023).
-- Loris Cro, [*Zig Makes Go Cross Compilation Just Work*](https://dev.to/kristoff/zig-makes-go-cross-compilation-just-work-29ho): the same claim, with the same title, shows up for Rust and other languages once people use `zig cc` as their C toolchain.
+- Loris Cro, [*Zig Makes Go Cross Compilation Just Work*](https://dev.to/kristoff/zig-makes-go-cross-compilation-just-work-29ho).
 
 ---
 
 ## Changelog
 
-- **0.9.2**, 24 November 2026: Item 21 moved to a new "Implementation notes" section; fuller context in Items 3, 7 and 17; technical fixes (Items 9, 10, 12, 16, 17); shorter sentences and simpler words throughout.
+- **0.9.2**, 24 November 2026: Item 21 moved to a new "Implementation notes" section; fuller context in Items 3, 7 and 17; technical fixes (Items 3, 6, 9, 10, 12, 16, 17, 18, 20, 21); shorter sentences and simpler words throughout.
 - **0.9.1**, 17 November 2026: proposal-notes intro, wording and snippet fixes (Items 3, 4, 7, 10, 12, 14, 18, 19, 21).
 - **0.9**, 22 August 2026: first edition.
