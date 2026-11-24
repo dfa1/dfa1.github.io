@@ -11,37 +11,36 @@ Editorial notes, stripped by Jekyll at build time and never shipped.
 - Open design notes: Item 8 refcount is a design, not code; Item 7 cursor issue is lmdb-ffm #4.
 {% endcomment %}
 
-*17 November 2026, version 0.9.1 (draft, living document)*
+*24 November 2026, version 0.9.2 (draft, living document)*
 
-*Java's Foreign Function & Memory API, one of the outcomes of [Project Panama](https://openjdk.org/projects/panama/),
-is well documented as an API. Wrapping a real C library with it is a different problem: who owns each pointer, who
-frees it, and when, is left to you. These are the patterns I use.*
+*Java's Foreign Function & Memory API came out of [Project Panama](https://openjdk.org/projects/panama/). The API
+itself is well documented. Wrapping a real C library with it is a different problem. Who owns each pointer, who
+frees it, and when: that part is up to you. These are the patterns I use.*
 
-These are notes toward a design-pattern proposal, not a finished catalog. Some items are established practice
-with a name; others are rules I kept rediscovering and have no name yet, so the titles are working labels and may
-change.
+These are notes toward a design-pattern proposal, not a finished catalog. Some items are known practice with a
+name. Others are rules I kept finding again, with no name yet. So the titles are working labels and may change.
 
-The format of the items is not final. For now each has a short title that states the rule, an opening that says
-why, an example from real code, and the caveats where the cost lives. Most examples come with the C prototype
-they bind, copied from `zstd.h`, `lmdb.h` or RocksDB's `c.h`. Half of FFM is reading a header correctly, and a Java
-snippet without its prototype hides the half that goes wrong. Code that shows a mistake is marked `// WRONG:` and
-followed by the fix, marked `// RIGHT:`.
+The format of the items is not final. For now, each item has a title that states the rule, an opening that says
+why, an example from real code, and the caveats. Most examples come with the C prototype they bind, copied from
+`zstd.h`, `lmdb.h` or RocksDB's `c.h`. Half of FFM is reading a header correctly. A Java snippet without its
+prototype hides the half that goes wrong. Code that shows a mistake is marked `// WRONG:`, and the fix that follows
+is marked `// RIGHT:`.
 
-The material comes from three projects: [rocksdb-ffm](https://github.com/dfa1/rocksdb-ffm) (FFM
-bindings for [RocksDB](https://rocksdb.org/)), [zstd-ffm](https://github.com/dfa1/zstd-ffm) (FFM
-bindings for [Zstandard](https://facebook.github.io/zstd/)), and [lmdb-ffm](https://github.com/dfa1/lmdb-ffm)
-(FFM bindings for [LMDB](https://www.lmdb.tech/)). They are useful together because their C APIs disagree
-about almost everything: how errors are reported, who owns a buffer, whether calls carry state, how transactions
-work. Yet the Java side kept landing on the same handful of rules. That is why these read as patterns rather than
-one-off fixes.
+The material comes from three projects: [rocksdb-ffm](https://github.com/dfa1/rocksdb-ffm) (FFM bindings for
+[RocksDB](https://rocksdb.org/)), [zstd-ffm](https://github.com/dfa1/zstd-ffm) (FFM bindings for
+[Zstandard](https://facebook.github.io/zstd/)), and [lmdb-ffm](https://github.com/dfa1/lmdb-ffm) (FFM bindings for
+[LMDB](https://www.lmdb.tech/)). They are useful together because their C APIs disagree on almost everything: how
+they report errors, who owns a buffer, whether calls keep state, how transactions work. Yet the Java side kept
+ending up with the same few rules. That is why these read as patterns, not one-off fixes.
 
-Prerequisites: familiarity with `Arena`, `MemorySegment`, `Linker`, `FunctionDescriptor` and
-`MethodHandle`. If they are new to you, [dev.java's FFM tutorials](https://dev.java/learn/ffm/) are the right starting point,
-[JEP 454](https://openjdk.org/jeps/454) is unusually readable on the design rationale, and Maurizio
-Cimadamore's [Project Panama design notes](https://cr.openjdk.org/~mcimadamore/panama/) are where the
-API's harder trade-offs (confinement, arenas, how segments address memory) were actually argued out.
+You should know `Arena`, `MemorySegment`, `Linker`, `FunctionDescriptor` and `MethodHandle`. If they are new to
+you, start with [dev.java's FFM tutorials](https://dev.java/learn/ffm/). [JEP 454](https://openjdk.org/jeps/454)
+explains the design clearly. Maurizio Cimadamore's [Project Panama design
+notes](https://cr.openjdk.org/~mcimadamore/panama/) are where the hard trade-offs were argued: confinement, arenas,
+and how segments address memory.
 
-Snippets assume this plumbing, the same in all three projects, and a static import of `ValueLayout.*`:
+Snippets assume this plumbing and a static import of `ValueLayout.*`. The plumbing is the same in all three
+projects:
 
 ```java
 public class NativeLibrary {
@@ -100,15 +99,18 @@ public class NativeLibrary {
 - [Item 18: Let the caller grant native access](#item-18)
 - [Item 19: Extract the bundled library once, into a directory only you can write](#item-19)
 - [Item 20: Test the ownership rules, not just the happy path](#item-20)
+
+**[Implementation notes](#implementation-notes)**
+
 - [Item 21: Ship one Java artifact and cross-compile the native library with Zig](#item-21)
 
 ## Memory and arenas {#memory}
 
 ### Item 1: Prefer a confined arena per operation {#item-1}
 
-Most calls need a few bytes of native memory for the length of one call and nothing after. The default, and
-usually the right answer: one arena, one thread, try-with-resources, memory freed at the closing brace. The
-smallest example is reading a zstd frame header: one input buffer in, one number out.
+Most calls need a few bytes of native memory for one call, and nothing after. The default is usually right: one
+arena, one thread, try-with-resources, and the memory is freed at the closing brace. The smallest example reads a
+zstd frame header: one buffer in, one number out.
 
 ```c
 unsigned long long ZSTD_getFrameContentSize(const void* src, size_t srcSize);
@@ -124,12 +126,12 @@ static long frameContentSize(byte[] compressed) throws Throwable {
 }
 ```
 
-The copy of `compressed` lives exactly as long as the call. Nothing comes back but a `long`, so there is
-nothing left to own when the block ends. Most of a binding is this simple or simpler. In rocksdb-ffm, roughly
-455 of the 835 bound symbols are plain scalar getters and setters, mostly on the `*Options` classes, that take
-or return an `int`, a `long` or a `boolean` and need no arena at all; the ones that do take a buffer follow the
-shape above. That is a grep-based count, so treat it as approximate, but the proportion is the point: the bulk
-of the mapping work is mechanical, and the rest of this article is about the other half.
+The copy of `compressed` lives exactly as long as the call. Only a `long` comes back, so nothing is left to own
+when the block ends. Most of a binding is this simple, or simpler. In rocksdb-ffm, about 455 of the 835 bound
+symbols are plain getters and setters, mostly on the `*Options` classes. They take or return an `int`, a `long` or
+a `boolean`, and need no arena at all. The ones that take a buffer follow the shape above. I got that count with
+grep, so it is rough, but the ratio is the point. Most of the mapping work is mechanical. The rest of this article
+is about the other half.
 
 The same shape with buffers in both directions is zstd-ffm's one-shot compression:
 
@@ -150,9 +152,9 @@ size_t written = ZSTD_compress(dst, bound, src, srcSize, level);
 free(dst);
 ```
 
-**Ownership:** entirely on the caller's side. Java allocates both `src` and `dst`; `ZSTD_compress` only reads
-one and writes the other. Nothing here is allocated by C, so there is nothing to free. The arena takes the place
-of the `malloc`/`free` pair:
+**Ownership:** all on the caller's side. Java allocates both `src` and `dst`. `ZSTD_compress` only reads one and
+writes the other. C allocates nothing here, so there is nothing to free. The arena replaces the `malloc`/`free`
+pair:
 
 ```java
 public static byte[] compress(byte[] src, ZstdCompressionLevel level) throws Throwable {
@@ -168,15 +170,14 @@ public static byte[] compress(byte[] src, ZstdCompressionLevel level) throws Thr
 }
 ```
 
-`copyIn` and `copyOut` are plain `MemorySegment.copy` calls, one per direction, and the only two copies in
-the path.
+`copyIn` and `copyOut` are plain `MemorySegment.copy` calls, one per direction. They are the only two copies in the
+path.
 
-Everything allocated inside the block dies with it: no lifetime to track, no ownership to document,
-no leak to find. Every other item in this part is a step away from this default, and each has to earn it.
+Everything allocated inside the block dies with it. There is no lifetime to track, no ownership to document, and no
+leak to find. Every other item in this part moves away from this default, and each one has to earn it.
 
-Prefer confined over shared. `Arena.ofShared()` lets segments cross threads, but closing it is much more
-expensive, because the deallocation has to become visible to every thread. Reach for it only when a segment
-really must outlive one thread.
+Prefer confined over shared. `Arena.ofShared()` lets segments cross threads, but closing it costs much more: every
+thread has to see that the memory is gone. Use it only when more than one thread really must use the segment.
 
 **Sources and examples**
 
@@ -185,17 +186,17 @@ really must outlive one thread.
 
 ### Item 2: Size out-params from the platform's own C types {#item-2}
 
-C returns multiple values through pointer arguments. On the Java side, allocate those slots in the same confined
-arena as everything else and never let them escape it.
+C returns extra values through pointer arguments. On the Java side, allocate those slots in the same confined arena
+as everything else. Never let them escape it.
 
 ```c
 char* rocksdb_get(rocksdb_t* db, const rocksdb_readoptions_t* options,
                   const char* key, size_t keylen, size_t* vallen, char** errptr);
 ```
 
-**Ownership:** `vallen` and `errptr` are scratch allocated by the caller and freed with the arena. What RocksDB
-writes *through* them, the value pointer and any error message, is a different story: both are allocated by C
-and handed to the caller on return. The value is released with `rocksdb_free`; the error message is [Item 16](#item-16)'s.
+**Ownership:** the caller allocates `vallen` and `errptr` as scratch, and the arena frees them. The returned value
+and any error message written to `errptr` are a different story. C allocates both and hands them to the caller. The
+value is released with `rocksdb_free`. The error message is covered in [Item 16](#item-16).
 
 The obvious way to size that scratch is also the wrong one:
 
@@ -210,10 +211,10 @@ try (Arena arena = Arena.ofConfined()) {
 }
 ```
 
-`JAVA_LONG` for `size_t*` works because `size_t` is 8 bytes on every mainstream 64-bit platform, but nothing in
-the code says so. The same guess for C's `long` breaks on Windows, where `long` is 32 bits even in a 64-bit
-process, so a binding written on Linux fails there without warning. `Linker` already knows the answer, keyed by
-the C type's own name:
+`JAVA_LONG` for `size_t*` works because `size_t` is 8 bytes on every common 64-bit platform. But nothing in the
+code says so. The same guess for C's `long` breaks on Windows, where `long` is 32 bits even in a 64-bit process. A
+binding written on Linux then fails there without warning. `Linker` already knows the answer, keyed by the C type's
+name:
 
 ```java
 // RIGHT: ask the Linker for the platform's size_t
@@ -222,9 +223,9 @@ MemorySegment vallen = arena.allocate(SIZE_T);
 
 `SIZE_T` is the plumbing's `Linker.nativeLinker().canonicalLayouts().get("size_t")`.
 
-`canonicalLayouts()` returns the target platform's C types (`"size_t"`, `"long"`, `"wchar_t"`, and the rest)
-as resolved by the same `Linker` that will make the call. Resolve it once per C type in the raw layer, and every
-out-param sized from it is right by construction.
+`canonicalLayouts()` returns the C types of the target platform (`"size_t"`, `"long"`, `"wchar_t"`, and the rest),
+as seen by the same `Linker` that makes the call. Look each type up once in the raw layer. Every out-param sized
+from it is then right on every platform.
 
 **Sources and examples**
 
@@ -242,7 +243,7 @@ char* value = rocksdb_get(db, readoptions, key, keylen, &vallen, &err);
 rocksdb_free(value);
 ```
 
-`rocksdb_get_pinned` skips the copy by handing back a pointer into memory RocksDB keeps owning:
+`rocksdb_get_pinned` skips the copy. It hands back a pointer into memory that RocksDB still owns:
 
 ```c
 rocksdb_pinnableslice_t* rocksdb_get_pinned(rocksdb_t* db, const rocksdb_readoptions_t* options,
@@ -259,33 +260,38 @@ const char* data = rocksdb_pinnableslice_value(slice, &vlen);
 rocksdb_pinnableslice_destroy(slice);
 ```
 
-The slice pins the value in the block cache, so `rocksdb_pinnableslice_value` returns a `const char*` that is
-valid until `rocksdb_pinnableslice_destroy` and is not yours to free. Reading it without a copy takes the
+The slice pins the value in the block cache. So `rocksdb_pinnableslice_value` returns a `const char*` that stays
+valid until `rocksdb_pinnableslice_destroy`, and that is not yours to free. To read it without a copy, use the
 three-argument `reinterpret`:
 
 ```java
-// The `null` cleanup is deliberate: this view borrows from the slice, it does
-// not own the memory, so closing `arena` must not attempt to free it.
-MemorySegment view = data.reinterpret(vlen, arena, null).asReadOnly();
+<R> R map(Arena arena, Mapper<R> fn, MemorySegment vallenOut) {
+    MemorySegment data = value(vallenOut);   // rocksdb_pinnableslice_value(ptr(), vallenOut)
+    long vlen = vallenOut.get(SIZE_T, 0);
+    // The `null` cleanup is deliberate: this view borrows from the slice, it does
+    // not own the memory, so closing `arena` must not attempt to free it.
+    MemorySegment view = data.reinterpret(vlen, arena, null).asReadOnly();
+    return fn.map(view);
+}
 ```
 
 `reinterpret(long, Arena, Consumer<MemorySegment>)` does three separate things:
 
 1. **Sets the size.** The segment now knows it is `vlen` bytes long.
-2. **Ties the lifetime to `arena`.** The segment dies when the arena closes; reading it after that throws
-   instead of touching freed memory.
-3. **Registers a cleanup action.** The consumer runs when the arena closes. Use it only for a buffer that
-   really is yours to free (`rocksdb_free` on a `rocksdb_get` result, say), and only with a short-lived arena:
-   it runs on whichever thread closes the arena, and on an arena that lives forever it never runs.
+2. **Ties the lifetime to `arena`.** The segment dies when the arena closes. Reading it after that throws, instead
+   of touching freed memory.
+3. **Registers a cleanup action.** The consumer runs when the arena closes. Use it only for a buffer that really is
+   yours to free, such as `rocksdb_free` on a `rocksdb_get` result. Use it only with a short-lived arena, too. It
+   runs on whichever thread closes the arena, and on an arena that lives forever it never runs.
 
-Steps 1 and 2 are what a zero-copy read is built on. Who frees the memory is a different question from how
-long Java may look at it, so pinned data takes the first two and a `null` for the third.
+A zero-copy read is built on steps 1 and 2. Who frees the memory is a separate question from how long Java may look
+at it. So pinned data takes the first two steps, and `null` for the third.
 
 Two ways to get it wrong:
 
 - **A wrong length cannot be caught.** You have told FFM the size, so `IndexOutOfBoundsException` won't save
   you. Read the length from the out-param (`vlen`), never guess it.
-- **Destroying the slice before closing the arena.** The view dies with its arena, not with the slice. Destroy
+- **The slice must outlive the arena.** The view dies with its arena, not with the slice. Destroy
   the slice first and the still-open arena lets Java read freed memory.
 
 **Sources and examples**
@@ -295,24 +301,24 @@ Two ways to get it wrong:
 
 ## Ownership {#ownership}
 
-Wrapping a native pointer in a Java object raises questions no C header answers: who frees it, and how many
-times; can ownership move to someone else without a free; can this object be released while something else still
-depends on it. The answers fall into three shapes:
+Wrapping a native pointer in a Java object raises questions that no C header answers. Who frees it, and how many
+times? Can ownership move to someone else without a free? Can this object be released while something else still
+depends on it? The answers fall into three shapes:
 
-| Shape | Class | Closing it | C++ analogue |
+| Shape | Class | Closing it | C++ equivalent |
 |---|---|---|---|
 | unique | `NativeObject` ([Item 4](#item-4)) | frees the pointer exactly once | `std::unique_ptr` |
 | parent | `NativeObjectWithChildren` ([Item 6](#item-6)) | closes every child first, then frees | none |
 | shared | refcounted ([Item 8](#item-8)) | frees when the last owner lets go | `std::shared_ptr` |
 
-The parent shape has no C++ analogue, and neither the STL nor Rust's standard library has one. Qt's `QObject`
-parent/child ownership is the closest prior art.
+The parent shape has no match in the C++ STL or in Rust's standard library. The closest earlier design is Qt's
+`QObject` parent/child ownership.
 
 ### Item 4: Free a native pointer exactly once, from any thread {#item-4}
 
-`close()` has to run its cleanup exactly once no matter how many times, or from how many threads, it is
-called. All three projects arrived at the same small base class before any of them named it as a pattern.
-zstd-ffm's version, with a constructor check added:
+`close()` must run its cleanup exactly once, however many times it is called and from however many threads. All
+three projects ended up with the same small base class before any of them called it a pattern. Here is zstd-ffm's
+version, with a constructor check added:
 
 ```java
 public abstract class NativeObject implements AutoCloseable {
@@ -351,7 +357,7 @@ public abstract class NativeObject implements AutoCloseable {
 }
 ```
 
-A wrapper is then a constructor and a `tryClose`. zstd-ffm's digested compression dictionary:
+A wrapper is then just a constructor and a `tryClose`. Here is zstd-ffm's digested compression dictionary:
 
 ```java
 public final class ZstdCompressDictionary extends NativeObject {
@@ -367,34 +373,32 @@ public final class ZstdCompressDictionary extends NativeObject {
 }
 ```
 
-The constructor check is not in the projects' versions yet. Without it, a wrapper built around
-`MemorySegment.NULL` is born closed, and the first `ptr()` call reports "native object is closed" for an object
-nobody closed. Refusing at construction moves the error to the call site that produced the bad pointer.
+The projects don't have the constructor check yet. Without it, a wrapper built around `MemorySegment.NULL` is born
+closed. The first `ptr()` call then reports "native object is closed" for an object nobody closed. Refusing at
+construction moves the error to the code that produced the bad pointer.
 
-Two things this buys that a hand-written `close()` per wrapper doesn't:
+This gives two things that a hand-written `close()` in each wrapper doesn't:
 
 - **One atomic swap handles both "called twice" and "called from two threads at once".** A `boolean closed`
   flag that is checked and then set is a race. Here the pointer *is* the flag, so there is no second field
   to fall out of sync.
-- **`tryClose` runs exactly once, with a pointer that is known to be non-NULL.** No null check repeated in
-  every subclass.
+- **`tryClose` runs exactly once, with a pointer that is known to be non-NULL.** No subclass has to repeat the null check.
 
-`close()` is `final`; only `tryClose(MemorySegment)` is abstract.
-
-The concurrency argument is made once, here, instead of audited again in every subclass that touches a native pointer.
+`close()` is `final`, and only `tryClose(MemorySegment)` is abstract. So the thread-safety argument is made once,
+here. It doesn't have to be checked again in every subclass.
 
 Two smaller choices in that snippet:
 
-- **`MemorySegment.NULL.equals(p)`, not `==`.** `equals` compares by address, so a NULL returned from a
-  downcall, which is a different object at address zero, still matches. `==` compares object identity and
-  misses it. Use `equals` for every NULL check in the binding.
-- **No `Cleaner` safety net for a caller who forgets `close()`.** A cleaner thread finalizing a leaked object
-  runs on an arbitrary thread, which is exactly where [Item 3](#item-3) warns a native `free` can go wrong. That trades a
-  leak, which shows up in monitoring, for a background thread quietly making native calls nobody asked for.
+- **`MemorySegment.NULL.equals(p)`, not `==`.** `equals` compares addresses. A NULL returned from a downcall is a
+  different object at address zero, and `equals` still matches it. `==` compares object identity and misses it. Use
+  `equals` for every NULL check in the binding.
+- **No `Cleaner` safety net for a caller who forgets `close()`.** A cleaner runs on its own thread, not the
+  caller's. That is the same caveat [Item 3](#item-3) gives for cleanup actions. A cleaner would trade a leak,
+  which shows up in monitoring, for a background thread that quietly makes native calls nobody asked for.
 
 **Sources and examples**
 
-- [`NativeObject`](https://github.com/dfa1/zstd-ffm/blob/main/zstd/src/main/java/io/github/dfa1/zstd/NativeObject.java), zstd-ffm. The constructor check shown above is not in the project yet.
+- [`NativeObject`](https://github.com/dfa1/zstd-ffm/blob/main/zstd/src/main/java/io/github/dfa1/zstd/NativeObject.java), zstd-ffm.
 - [`ZstdCompressDictionary`](https://github.com/dfa1/zstd-ffm/blob/main/zstd/src/main/java/io/github/dfa1/zstd/ZstdCompressDictionary.java), zstd-ffm.
 
 ### Item 5: Drop the pointer when C takes ownership of it {#item-5}
@@ -410,11 +414,11 @@ void rocksdb_filterpolicy_destroy(rocksdb_filterpolicy_t*);
 ```
 
 **Ownership:** `set_filter_policy` moves `filter_policy` into `options`. RocksDB's `c.cc` implements it as
-`options->rep.filter_policy.reset(filter_policy)`, so from here on `options`'s own destructor frees it.
-Calling `rocksdb_filterpolicy_destroy` on it afterward is a double free of memory the caller no longer owns.
+`options->rep.filter_policy.reset(filter_policy)`. From then on, the destructor of `options` frees it. Calling
+`rocksdb_filterpolicy_destroy` on it afterward is a double free.
 
-rocksdb-ffm's `NativeObject` (same shape as [Item 4](#item-4)'s, field named `owningPointer` there) has a second,
-package-private way to reach `MemorySegment.NULL` that skips `tryClose` entirely:
+rocksdb-ffm's `NativeObject` is close to [Item 4](#item-4)'s; its field is named `owningPointer`. It has a second,
+package-private way to reach `MemorySegment.NULL`, one that skips `tryClose` entirely:
 
 ```java
 public abstract class NativeObject implements AutoCloseable {
@@ -440,15 +444,17 @@ public BlockBasedTableOptions setFilterPolicy(FilterPolicy policy) {
 }
 ```
 
-The hard part isn't the method, it's knowing when to call it: nothing in a C signature says "takes
-ownership." The class's own javadoc lists where to find out. Read the C source and check whether the
-destructor calls `delete` on what you handed it; check the API docs, on the rare occasion they say so; or copy
-whatever the official JNI binding already worked out.
+The hard part isn't the method. It's knowing when to call it, because nothing in a C signature says "takes
+ownership." The class's javadoc lists where to find out:
 
-`close()` called after `transferOwnership()` is a no-op, since the pointer is already NULL. That is the point:
-the object still gets closed, it just no longer owns anything by then. Reusing the same sentinel has one flaw:
-`ptr()`'s exception afterward reads "native object is closed," which is wrong. The object gave its pointer away,
-it wasn't closed. The message was written for the close path and never adjusted for this second one.
+- read the C source, and check whether the destructor calls `delete` on what you passed in;
+- check the API docs, in the rare case they say so;
+- copy what the official JNI binding already worked out.
+
+After `transferOwnership()`, `close()` does nothing, since the pointer is already NULL. That is the point. The
+object still gets closed; it just owns nothing by then. Reusing the same NULL marker has one flaw. Afterward,
+`ptr()` throws "native object is closed", which is wrong: the object gave its pointer away, it wasn't closed. The
+message was written for the close path and never updated for this one.
 
 **Sources and examples**
 
@@ -457,10 +463,9 @@ it wasn't closed. The message was written for the close path and never adjusted 
 
 ### Item 6: Close children before their parent {#item-6}
 
-An object that borrows native memory from another object is that object's child, and children are released
-before their parent. The rule sounds obvious; the failure it prevents is easy to miss in review, because the
-mistake and the crash are two steps apart. `mdb_env_close`, `mdb_txn_abort`, and `mdb_cursor_close` all return
-nothing:
+An object that borrows native memory from another object is that object's child. Children are released before their
+parent. The rule sounds obvious, but the failure is easy to miss in review, because the mistake and the crash
+happen in different places. `mdb_env_close`, `mdb_txn_abort`, and `mdb_cursor_close` all return nothing:
 
 ```c
 void mdb_env_close(MDB_env *env);
@@ -468,11 +473,11 @@ void mdb_txn_abort(MDB_txn *txn);
 void mdb_cursor_close(MDB_cursor *cursor);
 ```
 
-**Ownership:** nothing here looks like a handoff; the hazard is the *hierarchy*. An `MDB_env*` owns every
-`MDB_txn*` opened against it, and each of those owns any `MDB_cursor*` opened against it. Closing the
-environment while one of its transactions is still open is undefined behavior. Cursors follow their own rules:
-one in a read-only transaction must be closed explicitly, one in a write transaction is closed with it. All of
-this lives in LMDB's prose documentation, nowhere in these signatures.
+**Ownership:** nothing here looks like a handoff. The danger is the *hierarchy*. An `MDB_env*` owns every
+`MDB_txn*` opened on it, and each of those owns any `MDB_cursor*` opened on it. Closing the environment while one
+of its transactions is still open is undefined behavior. Cursors have their own rules. A cursor in a read-only
+transaction must be closed explicitly. A cursor in a write transaction is closed with it. All of this is in LMDB's
+documentation, not in these signatures.
 
 ```java
 // WRONG: closes the environment while a transaction is still open
@@ -497,14 +502,14 @@ env.close();
 The early close and the crash are two different call sites, often two different stack traces, sometimes two
 different threads. A rule that lives only in documentation will be broken.
 
-rocksdb-ffm enforces it in code. `NativeObjectWithChildren` overrides `tryClose` as `final`: it walks a
-`ConcurrentHashMap`-backed set of registered children, releases each one, then calls the subclass's own
-`tryCloseResource`. A child registers with its parent in its constructor and unregisters first thing in its own
-release, so a long-lived parent doesn't pile up dead children. Cascading is safe here because releasing a
-snapshot, an iterator or a transaction doesn't need the thread that created it, so it can run on whatever thread
-is closing the `DB`. (LMDB's transactions don't allow that; [Item 7](#item-7) is the alternative.)
+rocksdb-ffm enforces the rule in code. `NativeObjectWithChildren` makes `tryClose` `final`. It walks a set of
+registered children, backed by a `ConcurrentHashMap`, and releases each one. Then it calls the subclass's own
+`tryCloseResource`. A child registers with its parent in its constructor. It unregisters as the first step of its
+own release, so a long-lived parent doesn't collect dead children. Cascading is safe here because a snapshot, an
+iterator or a transaction can be released from any thread, including the one closing the `DB`. LMDB's transactions
+don't allow that; [Item 7](#item-7) covers the alternative.
 
-What hangs off that base is the one rule applied repeatedly:
+Everything built on that base applies the same rule:
 
 ```
 Database
@@ -516,31 +521,33 @@ Database
     └── Snapshot
 ```
 
-The two rows under `Transaction` are the ones worth a look, because they were missing. A transaction hands out
-an iterator and a snapshot, and for a long time neither was registered with anything:
+The two rows under `Transaction` are worth a look, because they used to be missing. A transaction hands out an
+iterator and a snapshot, and for a long time neither was registered with anything:
 
 ```c
 const rocksdb_snapshot_t* rocksdb_transaction_get_snapshot(rocksdb_transaction_t* txn);
 ```
 
-**Ownership:** `c.cc` implements it as a `malloc`'d wrapper whose `rep` is `txn->rep->GetSnapshot()`, a
-snapshot the *transaction* owns, so the wrapper is valid exactly as long as the transaction is.
-The Java `Snapshot` knew only to `rocksdb_free` its wrapper; close the transaction, call
-`snapshot.sequenceNumber()`, and it reads freed memory. `Transaction.newIterator` had the same shape: an iterator
-with no owner at all. The gap surfaced while making `Transaction` itself a child of its database: the database's
-close would now destroy transactions, and with them any iterator or snapshot still alive. The fix is the same
-registration one level down. The transaction became a `NativeObjectWithChildren` and its iterator and snapshot
-became its children. **A borrowed object with no owner is the bug**, however innocent the method that creates it.
+**Ownership:** `c.cc` returns a `malloc`'d wrapper whose `rep` is `txn->rep->GetSnapshot()`. That snapshot belongs
+to the *transaction*, so the wrapper is valid exactly as long as the transaction is. The Java `Snapshot` only knew
+to `rocksdb_free` its wrapper. Close the transaction, call `snapshot.sequenceNumber()`, and it reads freed memory.
+`Transaction.newIterator` had the same problem: an iterator with no owner at all. The gap showed up while making
+`Transaction` itself a child of its database. Closing the database would now destroy transactions, and with them
+any iterator or snapshot still alive. The fix is the same registration, one level down. The transaction became a
+`NativeObjectWithChildren`, and its iterator and snapshot became its children. **A borrowed object with no owner is
+the bug**, however harmless the method that creates it looks.
 
-**Handed out, not handed over.** Most children are created by the caller and closed by the caller, with the
-parent's close as the safety net. A rocksdb-ffm `ColumnFamilyHandle` is the other kind: the database opens every
-handle itself, and `db.getColumnFamily(name)` hands the *same* object to every caller. If `close()` really closed
-it, the idiomatic `try (var cf = db.getColumnFamily(name))`, which tooling nags you to write since it returns an
-`AutoCloseable`, would destroy the handle for every other user of that database. So `close()` on it is a no-op,
-and only the owner frees it, through a separate package-private `release()` that the parent's sweep calls. That
-is a third state next to "owns its pointer" and "gave it away": `transferOwnership()` nulls the pointer,
-`makeImmortal()` keeps a shared default alive for the whole process, and this child is freed exactly once, by its
-parent.
+**Handed out, not handed over.** The caller creates and closes most children, and the parent's close is the safety
+net. A rocksdb-ffm `ColumnFamilyHandle` is the other kind. The database opens every handle itself, and
+`db.getColumnFamily(name)` gives the *same* object to every caller. It returns an `AutoCloseable`, so IDEs push you
+to write `try (var cf = db.getColumnFamily(name))`. If `close()` really closed it, that would destroy the handle
+for every other user of the database. So `close()` on it does nothing. Only the owner frees it, through a separate
+package-private `release()` that the parent calls when it closes. That makes three ways for rocksdb-ffm's `close()`
+not to free:
+
+- `transferOwnership()` ([Item 5](#item-5)) sets the pointer to NULL;
+- `makeImmortal()` keeps a shared default alive for the whole process;
+- a handed-out child is freed exactly once, by its parent.
 
 **Sources and examples**
 
@@ -550,29 +557,31 @@ parent.
 
 ### Item 7: Refuse to close what is still in use {#item-7}
 
-[Item 6](#item-6) closes children on the parent's behalf. That works when the borrower is an object the parent
-can release. It does not work when the borrower is a *call in progress*: a callback running inside a native call
-that still uses the parent, with nothing to release, only a stack frame to return to.
+[Item 6](#item-6) closes children for the parent. That works when the borrower is an object the parent can release.
+It doesn't work when the borrower is a *call in progress*: a callback running inside a native call that still uses
+the parent. There is nothing to release, only a stack frame to return to.
 
 ```c
 void rocksdb_close(rocksdb_t* db);
 ```
 
-**Ownership:** `rocksdb_close` deletes the `DB`. Nothing in the signature says that every native call currently
-inside it, including the one running this callback, is left holding freed memory.
+**Ownership:** `rocksdb_close` deletes the `DB`. The signature doesn't say what happens to native calls still
+running inside it, including the one running this callback. They are left holding freed memory.
 
 ```java
 // WRONG: closes the database under the read that is running this callback
-db.get(key, value -> {
-    db.close();
-    return value.get(ValueLayout.JAVA_BYTE, 0);
-});   // SIGSEGV — CachableEntry<Block>::ReleaseCacheHandle
+try (var db = RocksDB.openReadWrite(dir, opts)) {
+    db.get(key, value -> {
+        db.close();
+        return value.get(ValueLayout.JAVA_BYTE, 0);
+    });   // SIGSEGV — CachableEntry<Block>::ReleaseCacheHandle
+}
 ```
 
-The pinned value points into the block cache, and when the callback returns the read releases it into a cache the
-close already destroyed. Reproduced in rocksdb-ffm, in a forked JVM: the same SIGSEGV from a merge operator during
-a `get` and from a logger during a `flush`. From a background thread (merge operator, compaction filter, event
-listener) it is a hang instead: `rocksdb_close` waits for the job that is running the callback.
+The pinned value points into the block cache. When the callback returns, the read releases it into a cache that the
+close already destroyed. I reproduced this in rocksdb-ffm, in a forked JVM. A merge operator during a `get` gives
+the same SIGSEGV, and so does a logger during a `flush`. From a background thread (merge operator, compaction
+filter, event listener), it hangs instead: `rocksdb_close` waits for the job that is running the callback.
 
 Cascading cannot help, so the database refuses:
 
@@ -598,23 +607,23 @@ private static boolean inCallback() {
 }
 ```
 
-- **It refuses before anything is released.** The check runs ahead of [Item 4](#item-4)'s pointer swap, so the
-  database stays open: the read finishes and the caller closes it once the callback has returned.
-- **It pays on the cold path.** A `ScopedValue` set around every callback costs about 6.5 ns in a rough loop, on
-  every pinned get and every merge or filter call. A stack walk costs about 1 µs at 10 frames and 9 µs at 200, but
-  only inside `close()`.
-- **The list is maintained by hand.** Forgetting a new callback type brings the crash back for that callback only;
-  one test per callback kind pins the list down.
-- **It guards the database, not everything.** Closing the *iterator* a mapper is reading from, inside that mapper,
-  still leaves its view pointing at freed memory. Another thread closing the database mid-callback is the ordinary
-  close-versus-call race, which none of these libraries protect against.
+- **It refuses before anything is released.** The check runs before [Item 4](#item-4)'s pointer swap, so the
+  database stays open. The read finishes, and the caller can close it after the callback returns.
+- **It pays only on the cold path.** The alternative, a `ScopedValue` set around every callback, costs about 6.5 ns
+  in a rough loop. That cost lands on every pinned get and every merge or filter call. A stack walk costs about 1
+  µs at 10 frames and 9 µs at 200, but only inside `close()`.
+- **The list is kept by hand.** Forget a new callback type, and the crash comes back for that callback. One test
+  per callback type keeps the list honest.
+- **It guards the database, not everything.** A mapper that closes the *iterator* it is reading from still leaves
+  its view pointing at freed memory. Another thread closing the database during a callback is the usual
+  close-versus-call race. None of these libraries protect against it.
 
-**Refuse before you release, not after.** LMDB has the same problem one shape over: an `MDB_txn` belongs to the
-thread that began it, so `env.close()` on another thread cannot abort it without corrupting the reader table or
-racing a call in flight. lmdb-ffm's `LmdbEnv` counts open transactions and refuses, but in `tryClose`, after
-[Item 4](#item-4)'s `close()` already swapped the pointer. The wrapper then considers itself closed whatever
-`tryClose` decides: `mdb_env_close` can never be called, and the environment and its upcall-stub arena leak until the
-process exits. The caller is told about their bug and handed a second one. Refusing before the swap fixes it:
+**Refuse before you release, not after.** LMDB has a similar problem. An `MDB_txn` belongs to the thread that began
+it. So `env.close()` on another thread can't abort it without corrupting the reader table or racing a running call.
+lmdb-ffm's `LmdbEnv` counts open transactions and refuses. But it refuses in `tryClose`, after [Item 4](#item-4)'s
+`close()` has already swapped the pointer. The wrapper now thinks it is closed, whatever `tryClose` decides.
+`mdb_env_close` can never be called, and the environment and its upcall-stub arena leak until the process exits.
+The caller learns about their bug and gets a second one. Refusing before the swap fixes it:
 
 ```java
 // RIGHT: the environment stays open and can be closed later
@@ -627,24 +636,24 @@ public void close() {
 }
 ```
 
-This needs a `close()` a subclass can override, and lmdb-ffm's is `final`, so at the time of writing it still
-ships the `tryClose` version. Neither version is airtight: `mdb_txn_begin` returns before the transaction registers with the count,
-so a `beginTxn()` racing `close()` can slip through.
+This needs a `close()` that a subclass can override. lmdb-ffm's `close()` is `final`, so for now it still ships the
+`tryClose` version. Neither version is fully safe. `mdb_txn_begin` returns before the transaction is added to the
+count, so a `beginTxn()` that races `close()` can slip through.
 
 **Sources and examples**
 
 - [`NativeDB#close`](https://github.com/dfa1/rocksdb-ffm/pull/342), rocksdb-ffm PR #342; the first, listener-only version is [PR #341](https://github.com/dfa1/rocksdb-ffm/pull/341).
 - [Closing from inside a callback](https://github.com/dfa1/rocksdb-ffm/blob/main/docs/explanation.md#closing-from-inside-a-callback), rocksdb-ffm `docs/explanation.md`.
 - [`LmdbEnv#tryClose`](https://github.com/dfa1/lmdb-ffm/pull/15), lmdb-ffm PR #15.
-- [Cursor outlives its transaction](https://github.com/dfa1/lmdb-ffm/issues/4), lmdb-ffm issue #4: the same shape one level down, open at the time of writing.
+- [Cursor outlives its transaction](https://github.com/dfa1/lmdb-ffm/issues/4), lmdb-ffm issue #4: the same problem one level down, still open.
 
 ### Item 8: Share ownership when a borrower can outlive its owner {#item-8}
 
-`NativeObject` answers "how does one wrapper free its own pointer exactly once." It doesn't answer what happens
-when a *second* wrapper depends on that pointer without owning it.
+`NativeObject` answers one question: how does a wrapper free its own pointer exactly once? It doesn't say what
+happens when a *second* wrapper depends on that pointer without owning it.
 
-zstd-ffm's `ZstdCompressContext#refDictionary` attaches a pre-digested dictionary by reference, and its javadoc
-already says so:
+zstd-ffm's `ZstdCompressContext#refDictionary` attaches a pre-digested dictionary by reference. Its javadoc says
+so:
 
 ```java
 /// The reference is borrowed: `dict` must stay open for as long as this
@@ -653,10 +662,9 @@ already says so:
 public ZstdCompressContext refDictionary(ZstdCompressDictionary dict) { /* ... */ }
 ```
 
-Nothing enforces that sentence. Closing the dictionary under a live context is a two-line
-reproduction, found while closing pitest-reported mutation gaps in the dictionary tests:
-the round-trip suite passes even with `refDictionary` mutated to a no-op, which is exactly what mutation testing
-exists to catch.
+Nothing enforces that sentence. Closing the dictionary under a live context crashes in two lines. I found it while
+fixing mutation gaps that pitest reported in the dictionary tests. The round-trip tests passed even with
+`refDictionary` changed to do nothing. Catching that is exactly what mutation testing is for.
 
 ```java
 // WRONG: closes the dictionary while the context still references it
@@ -677,33 +685,32 @@ try (ZstdCompressDictionary cdict = new ZstdCompressDictionary(dict);
 }
 ```
 
-**Why FFM's own safety net doesn't catch this.** `Arena` and `MemorySegment` liveness checks protect the
-segment passed directly as an argument to *this* downcall. `refDictionary` hands zstd a raw pointer that zstd
-stores inside its own `ZSTD_CCtx` struct for later. Once the call returns, Java has no further say. The next
-`compress()` dereferences whatever zstd remembers, freed or not. It is a use-after-free like any other native
-library's, because that is what it is.
+**Why FFM's own safety net doesn't catch this.** `Arena` and `MemorySegment` checks protect a segment passed
+directly to *this* downcall. `refDictionary` gives zstd a raw pointer, and zstd stores it in its own `ZSTD_CCtx`
+struct for later. Once the call returns, Java has no say. The next `compress()` reads whatever zstd remembers,
+freed or not. It is a plain native use-after-free.
 
-**Which fix applies.** Two shapes of "A depends on B's native pointer" show up across these bindings, and they
-want opposite remedies:
+**Which fix applies.** "A depends on B's native pointer" comes in two shapes in these bindings, and they need
+opposite fixes:
 
-- **The child can't exist without the parent.** rocksdb-ffm's `Snapshot` needs its owning `DB`'s pointer just
-  to release itself via `rocksdb_release_snapshot`. Remedy: cascade-close, [Item 6](#item-6).
+- **The child can't exist without the parent.** rocksdb-ffm's `Snapshot` needs its `DB`'s pointer just to release
+  itself with `rocksdb_release_snapshot`. The fix: cascade-close, [Item 6](#item-6).
 - **The borrower only uses one reference and is fine without it.** `ZstdCompressContext` borrows a
-  `ZstdCompressDictionary`, and stays valid for everything else even if that reference breaks. Cascading here
-  would kill a context that is still perfectly usable. Remedy: fix the reference, not the object.
+  `ZstdCompressDictionary`. It stays usable for everything else even if that reference breaks. Cascading here would
+  kill a context that still works. The fix: repair the reference, not the object.
 
 The second shape is shared ownership: more than one object holds the pointer, and the last to let go frees it.
 `refDictionary` needs exactly that and doesn't have it yet.
 
-A liveness flag, "check that my dependency is still open right before use, throw if not", sounds like the
-obvious fix and isn't one. It only works when the borrower's own thread is the only thing that can invalidate
-the reference. `ZstdCompressDictionary` is documented immutable once built and safe to share across threads, so
-a *different* thread can call `close()` between the check and the call. That turns a crash into a slightly more
-readable race, not into no race.
+A liveness flag sounds like the obvious fix: check that the dependency is still open right before use, and throw if
+not. It isn't a fix. It only works if the borrower's own thread is the only one that can break the reference.
+`ZstdCompressDictionary` is documented as immutable once built and safe to share across threads. So a *different*
+thread can call `close()` between the check and the call. The crash becomes a race that is a little easier to read,
+but still a race.
 
-Shared ownership removes the window instead of narrowing it. Implement it with a reference count: the borrower
-stops borrowing and becomes a co-owner, so as long as it holds its reference the native memory cannot be freed
-under it, and the last release frees it.
+Shared ownership closes the window instead of narrowing it. Build it with a reference count. The borrower stops
+borrowing and becomes a co-owner. While it holds its reference, the native memory can't be freed under it. The last
+release frees it.
 
 ```java
 private final AtomicInteger refCount = new AtomicInteger(1);   // the constructor's own reference
@@ -721,49 +728,47 @@ void release() {
 }
 ```
 
-Compare-and-increment, not a blind `incrementAndGet()`: bringing a released count back from zero is the classic
-refcounting bug. Public `close()` becomes "release the constructor's own reference," not an unconditional free.
-`refDictionary` calls `retain()` when it attaches and must `release()` on replacement, on an explicit clear, on a
-parameter `reset()` that drops the dictionary, and on the context's own close.
+Use compare-and-increment, not a blind `incrementAndGet()`. Bringing a count back from zero is the classic
+refcounting bug. Public `close()` now means "release the constructor's reference", not "free now". `refDictionary`
+calls `retain()` when it attaches. It must call `release()` in four places: on replacement, on an explicit clear,
+on a parameter `reset()` that drops the dictionary, and on the context's own close.
 
-**The cost.** `close()` stops being deterministic from the caller's point of view: calling it while a context
-still holds a reference no longer frees anything, it just lowers a count. That is a real change from "`close()`
-frees now," which is otherwise this codebase's convention. And the bookkeeping doesn't disappear, it moves: every
-path that acquires must release, or a crash turns into a leak. Safer, but still a bug class that depends on
-discipline, the same shape as the child registration [Item 6](#item-6) leans on.
+**The cost.** The caller can no longer predict when `close()` frees. Calling it while a context still holds a
+reference frees nothing; it just lowers a count. That breaks "`close()` frees now", the rule everywhere else in the
+codebase. And the bookkeeping doesn't go away, it moves. Every path that acquires must release, or the crash turns
+into a leak. That is safer, but it still depends on discipline, just like the child registration in [Item
+6](#item-6).
 
-**One base, three opt-in shapes.** The refcount belongs on the class that needs shared ownership, the children
-`Set` on the one that needs a parent. Neither goes into `NativeObject` itself, which every plain wrapper still
-extends and shouldn't have to carry weight it never uses.
+**One base, three opt-in shapes.** The refcount goes on the class that needs shared ownership. The children `Set`
+goes on the class that needs to be a parent. Neither goes into `NativeObject` itself. Every plain wrapper extends
+it, and shouldn't carry weight it never uses.
 
-Status: the reproduction above is real; the refcounting is a design, not landed code. Two documents frame
-it: Maurizio Cimadamore's design note on why FFM is lifetime-centric rather than pointer-centric, and `Arena`'s
-javadoc guarantee that access after close is always a clean `IllegalStateException`.
-That guarantee holds only for what the arena itself tracks, and a pointer copied into a C struct by
-`refDictionary` is, by construction, not that.
+Status: the reproduction above is real. The refcounting is a design, not shipped code. Two documents frame it. One
+is Maurizio Cimadamore's note on why FFM is built around lifetimes rather than pointers. The other is `Arena`'s
+javadoc promise that access after close is always a clean `IllegalStateException`. That promise covers only what
+the arena itself tracks. A pointer that `refDictionary` copies into a C struct is never one of those.
 
 **Sources and examples**
 
-- [`ZstdCompressContext#refDictionary`](https://github.com/dfa1/zstd-ffm/blob/main/zstd/src/main/java/io/github/dfa1/zstd/ZstdCompressContext.java), zstd-ffm: the borrowed-reference contract, found unenforced while closing pitest-reported mutation gaps in the dictionary tests.
-- Maurizio Cimadamore, [*Lifetimes in the Foreign Function & Memory API*](https://cr.openjdk.org/~mcimadamore/panama/why_lifetimes.html): a pre-`Arena` design note, written against the API's earlier `SegmentScope` name, arguing FFM should be lifetime-centric rather than pointer-centric: allocate related resources from one shared scope so they are freed together. Its worked examples (an array of C strings sharing its elements' scope, `dlopen`/`dlsym` symbols sharing their library handle's scope) are the JDK's own answer to the parent shape ([Item 6](#item-6)). The many-independent-borrowers shape isn't part of its argument.
-- [`Arena` javadoc, JDK 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/foreign/Arena.html): access after close is always a clean `IllegalStateException`, for a segment the arena itself tracks. A pointer copied into a C struct by `refDictionary` isn't one of those.
+- [`ZstdCompressContext#refDictionary`](https://github.com/dfa1/zstd-ffm/blob/main/zstd/src/main/java/io/github/dfa1/zstd/ZstdCompressContext.java), zstd-ffm: the borrowed-reference contract.
+- Maurizio Cimadamore, [*Lifetimes in the Foreign Function & Memory API*](https://cr.openjdk.org/~mcimadamore/panama/why_lifetimes.html): a design note from before `Arena`, written when the API still used the name `SegmentScope`. It argues that FFM should be built around lifetimes, not pointers: allocate related resources from one shared scope, so they are freed together. Its examples (an array of C strings sharing its elements' scope, `dlopen`/`dlsym` symbols sharing their library handle's scope) are the JDK's own answer to the parent shape ([Item 6](#item-6)). It doesn't cover many independent borrowers.
+- [`Arena` javadoc, JDK 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/foreign/Arena.html): access after close is always a clean `IllegalStateException`, for a segment the arena itself tracks.
 
 ### Item 9: Give a handle its own arena when it owns buffers or stubs {#item-9}
 
-Between "lives for one call" and "lives forever" sits the common case: a native object that is expensive to
-create, reused across many calls, and freed explicitly. `ZSTD_CCtx` is the classic example; `rocksdb_t` and
-`rocksdb_iterator_t` have the same shape. [Item 4](#item-4)'s `NativeObject` already owns the pointer, and for a handle
-that owns nothing else that is enough. When the wrapper also owns Java-side buffers or upcall stubs, those need a
-second resource next to the pointer, an arena, with its own lifetime to manage:
+Between "lives for one call" and "lives forever" sits the common case. A native object is expensive to create,
+reused across many calls, and freed explicitly. `ZSTD_CCtx` is the classic example, and `rocksdb_t` and
+`rocksdb_iterator_t` have the same shape. [Item 4](#item-4)'s `NativeObject` already owns the pointer. For a handle
+that owns nothing else, that is enough. When the wrapper also owns Java-side buffers or upcall stubs, it needs a
+second resource next to the pointer: an arena, with its own lifetime.
 
 ```c
 ZSTD_CCtx* ZSTD_createCCtx(void);
 size_t     ZSTD_freeCCtx(ZSTD_CCtx* cctx);   /* compatible with NULL pointer */
 ```
 
-**Ownership:** `ZSTD_createCCtx` returns a pointer C no longer tracks; ownership passes to the caller at once.
-`ZSTD_freeCCtx` is the other half of that contract: call it exactly once, which is what `NativeObject` ([Item 4](#item-4))
-guarantees.
+**Ownership:** `ZSTD_createCCtx` returns a pointer that C no longer tracks. The caller owns it at once.
+`ZSTD_freeCCtx` is the other half: call it exactly once, which `NativeObject` ([Item 4](#item-4)) guarantees.
 
 ```java
 public final class ZstdCompressStream extends NativeObject {
@@ -804,37 +809,38 @@ public final class ZstdCompressStream extends NativeObject {
 ```
 
 `ZSTD_createCCtx` returns NULL when allocation fails, so `createCctx` checks before the pointer reaches
-`NativeObject`. The real code keeps that check in a shared `NativeCall.createOrThrow` helper; it is inlined
-above to show what it does.
+`NativeObject`. The real code keeps that check in a shared `NativeCall.createOrThrow` helper. It is inlined above
+to show what it does.
 
-`super(createCctx())` hands the pointer to `NativeObject`; `arena` is a second, independent resource this same
-wrapper owns, backing the `in`/`out` buffers. `tryClose` is the one hook `NativeObject` calls, and everything
-inside it, including what order to free things in, is this class's own business.
+`super(createCctx())` hands the pointer to `NativeObject`. `arena` is a second, separate resource that the same
+wrapper owns, and it backs the `in`/`out` buffers. `tryClose` is the one hook `NativeObject` calls. What happens
+inside it, including the order of the frees, is up to this class.
 
-Order matters: **free the native object first, then close the arena.** For a plain `ZSTD_CCtx` neither resource
-touches the other, so reversing the two lines wouldn't crash. But the moment a wrapper's arena backs an upcall
-stub instead of a plain buffer ([Item 10](#item-10)'s comparator), that stops being true: the native side can still call
-back into the stub during its own teardown, and closing the arena first pulls the stub out from under it
-mid-call. Freeing in this order everywhere costs nothing when the hazard is absent, and saves working out the
-answer case by case for the wrappers where it is present.
+Order matters: **free the native object first, then close the arena.** For a plain `ZSTD_CCtx`, neither resource
+touches the other, so swapping the two lines wouldn't crash. But once the arena backs an upcall stub instead of a
+plain buffer ([Item 10](#item-10)'s comparator), the order matters. The native side can still call the stub while
+it tears itself down. Closing the arena first pulls the stub away in the middle of that call. Using this order
+everywhere costs nothing when there is no stub. It also saves you from working out the answer for each wrapper that
+has one.
 
-This is also where you decide the object's thread policy rather than inherit it. `ZSTD_CCtx` isn't thread-safe,
-and a confined arena enforces that for the buffers it owns: touching them from another thread throws
-`WrongThreadException`. It does not guard the `ZSTD_CCtx` pointer itself, and it constrains `close()`: closing
-from another thread frees the native object, then fails in `arena.close()`, and `NativeObject.close()` swallows
-that exception, leaking the arena. Close from the creating thread.
+This is also where you choose the object's thread policy, instead of inheriting one. `ZSTD_CCtx` isn't thread-safe.
+A confined arena enforces that for the buffers it owns: touching them from another thread throws
+`WrongThreadException`. It doesn't guard the `ZSTD_CCtx` pointer itself. It also limits `close()`. Closing from
+another thread frees the native object, then fails in `arena.close()`. `NativeObject.close()` swallows that
+exception, and the arena leaks. Close from the thread that created the object.
 
-Two things about the shown constructor and `tryClose`:
+Two things about the constructor and `tryClose` above:
 
-- **The constructor leaks on failure.** If `Arena.ofConfined()` or either `new ZstdStreamBuffer(arena)` throws
-  *after* `super(createCctx())` has run, the object never finishes constructing. Nobody holds a reference to
-  it, so nobody can call `close()`, and the `ZSTD_CCtx` it already owns leaks. `NativeObject`'s constructor
-  can't help; the failure happens later, in the subclass. The fix is a `try`/`catch` around everything after
-  `super(...)` that closes `this` before rethrowing. Add it wherever a constructor does real work after taking
+- **The constructor leaks on failure.** Say `Arena.ofConfined()` or one of the `new ZstdStreamBuffer(arena)` calls
+  throws *after* `super(createCctx())` has run. The object is never fully built. Nobody holds a reference to it, so
+  nobody can call `close()`, and the `ZSTD_CCtx` it already owns leaks. `NativeObject`'s constructor can't help,
+  because the failure happens later, in the subclass. The fix is a `try`/`catch` around everything after
+  `super(...)` that closes `this` before rethrowing. Add it to any constructor that does real work after taking
   ownership of a pointer, this one included.
-- **The discarded `long` from `FREE_CCTX.invokeExact` is deliberate.** `ZSTD_freeCCtx` reports an error only
-  for a static context, which this binding never creates. `var _ =` says "read, and ignored on purpose," which
-  is a different claim than never having read it at all.
+- **The discarded `long` from `FREE_CCTX.invokeExact` is deliberate.** `ZSTD_freeCCtx` reports an error only for a
+  static context, and this binding never creates one. `invokeExact` needs the `(long)` cast to match the handle's
+  type. Java won't accept a bare cast as a statement, so the value must go somewhere. `var _ =` says "read, and
+  ignored on purpose."
 
 **Sources and examples**
 
@@ -842,11 +848,10 @@ Two things about the shown constructor and `tryClose`:
 
 ### Item 10: Scope an upcall stub to the life of the object that uses it {#item-10}
 
-Upcalls are where lifetime stops being about buffers. dev.java's
-[Calling Java from native code](https://dev.java/learn/ffm/upcall/) covers the mechanics; this item is about
-how long the stub has to live. A RocksDB custom comparator is registered once and called later, during
-compaction, on a thread you didn't create. The stub must stay valid until the comparator is destroyed, not
-until the call returns.
+With upcalls, lifetime stops being about buffers. dev.java's [Calling Java from native
+code](https://dev.java/learn/ffm/upcall/) covers how they work. This item is about how long the stub has to live. A
+RocksDB custom comparator is registered once and called later, during compaction, on a thread you didn't create.
+The stub must stay valid until the comparator is destroyed, not just until the call returns.
 
 RocksDB takes the comparator as three function pointers plus a state pointer:
 
@@ -857,9 +862,9 @@ rocksdb_comparator_t* rocksdb_comparator_create(
     const char* (*name)(void*));
 ```
 
-**Ownership:** RocksDB owns the right to *call* `compare` and `name` for the comparator's lifetime, and calls
-`destructor(state)` exactly once when it is done. `state` itself is opaque to RocksDB. Whatever it points to is
-the caller's own memory, so releasing it is the caller's job, done inside that `destructor` callback.
+**Ownership:** RocksDB may *call* `compare` and `name` for as long as the comparator lives. It calls
+`destructor(state)` exactly once when it is done. RocksDB never looks inside `state`. Whatever it points to is the
+caller's memory, so the caller releases it, inside that `destructor` callback.
 
 Each of those function pointers is an upcall stub on the Java side:
 
@@ -869,9 +874,9 @@ MethodHandle target = MethodHandles.lookup()
 MemorySegment stub = linker.upcallStub(target, COMPARE_DESC, arena);
 ```
 
-The `arena` argument is the whole story: the stub is valid exactly as long as the arena is open. So the arena
-has to be scoped to the *native object's* life, per [Item 9](#item-9), and closed only after the library is done with the
-comparator. lmdb-ffm's `LmdbEnv` keeps one for exactly this, next to the environment pointer it already owns:
+The `arena` argument is the whole story: the stub is valid exactly as long as the arena is open. So the arena must
+live as long as the *native object*, as in [Item 9](#item-9). Close it only after the library is done with the
+comparator. lmdb-ffm's `LmdbEnv` keeps an arena for exactly this, next to the environment pointer it already owns:
 
 ```java
 public final class LmdbEnv extends NativeObject {
@@ -891,8 +896,8 @@ public final class LmdbEnv extends NativeObject {
 
 Three rules for any binding's contributing guide:
 
-- **An exception escaping an upcall takes down the VM.** Every stub body is a `try`/`catch (Throwable)`;
-  [Item 17](#item-17) covers what to do with the failure. The complete stub builder from lmdb-ffm, with the catch in place:
+- **An exception escaping an upcall takes down the VM.** Every stub body is a `try`/`catch (Throwable)`. [Item
+  17](#item-17) covers what to do with the failure. Here is lmdb-ffm's full stub builder, with the catch in place:
 
   ```java
   final class LmdbComparators {
@@ -923,13 +928,14 @@ Three rules for any binding's contributing guide:
       }
   }
   ```
-- **Reachability is not enough.** A strong reference to the stub segment doesn't keep it callable; the arena
-  being open does. Forgetting this produces a crash far from the cause.
-- **Per-instance stubs are cheap to write and expensive in bulk.** `bindTo` above gives one stub per
-  comparator, each with its own generated code, which is fine for the handful of comparators a database has.
-  For something created often, use the C idiom instead: one static stub for everyone, and the `void* state`
-  pointer the library passes back to tell instances apart. rocksdb-ffm's merge operator does this with a
-  registry whose keys are fake addresses:
+- **C holding the pointer counts for nothing.** The stub works while its arena is open, and only Java decides that.
+  Close an explicit arena, or drop the last Java reference to an auto arena, and the stub is freed, whatever C
+  still holds. Forget this and you get a crash far from the cause.
+- **One stub per instance is cheap to write and expensive in bulk.** `bindTo` above gives each comparator its own
+  stub, with its own generated code. That is fine for the few comparators a database has. For something created
+  often, use the C idiom instead: one static stub for everyone, plus the `void* state` pointer that the library
+  passes back to tell instances apart. rocksdb-ffm's merge operator does this with a registry whose keys are fake
+  addresses:
 
   ```java
   final class UpcallRegistry<T> {
@@ -953,8 +959,8 @@ Three rules for any binding's contributing guide:
   }
   ```
 
-  `state` is never dereferenced by C, so it doesn't have to point anywhere; it only has to round-trip. The
-  shared stubs are `static final`, built once at class init.
+  C never dereferences `state`, so it doesn't have to point anywhere. It only has to come back unchanged. The
+  shared stubs are `static final`, built once when the class loads.
 
 **Sources and examples**
 
@@ -964,18 +970,18 @@ Three rules for any binding's contributing guide:
 
 ## API shape {#api-shape}
 
-The public layer exists to hide FFM from callers, not to pile abstraction on top of it. The test for a helper
-is whether it removes a repeated mistake or just a repeated line. zstd-ffm's `checkReturnValue` is the first
-kind: every zstd call returns a `size_t` that may be an error code, and the lambda puts the check in one place.
+The public layer exists to hide FFM from callers, not to stack abstractions on top of it. To judge a helper, ask:
+does it remove a repeated mistake, or just a repeated line? zstd-ffm's `checkReturnValue` is the first kind. Every
+zstd call returns a `size_t` that may be an error code, and the lambda puts the check in one place.
 
 ```java
 long written = NativeCall.checkReturnValue(() -> (long) Bindings.COMPRESS.invokeExact(
         out, bound, in, (long) src.length, level.value()));
 ```
 
-The cost is one lambda and one extra frame per call. For a one-shot `compress` that is nothing. In a streaming
-loop that crosses into C once per chunk it is worth a look at the profile ([Item 14](#item-14) has the caveat on inlining
-through the helper), and the spelled-out form is the same check without the indirection:
+The cost is one lambda and one extra frame per call. For a one-shot `compress`, that is nothing. In a streaming
+loop that calls into C once per chunk, check the profile; [Item 14](#item-14) has the caveat on inlining through
+the helper. The written-out form is the same check without the extra layer:
 
 ```java
 long written = (long) Bindings.COMPRESS.invokeExact(out, bound, in, (long) src.length, level.value());
@@ -984,37 +990,37 @@ if (NativeCall.isError(written)) {
 }
 ```
 
-Abstract the check, not the call. A helper that also chose buffers, levels, or arenas for the caller would be
-the second kind, and would soon need options of its own.
+Abstract the check, not the call. A helper that also picked buffers, levels, or arenas for the caller would soon
+need options of its own.
 
 ### Item 11: Keep the generated raw layer out of the public API {#item-11}
 
 Every binding worth using has two layers:
 
-- **Raw layer**, package-private. One method per C symbol, signature mirrors the header exactly, no
-  interpretation, no cleverness. Generated by jextract, or listed by hand in one `Bindings` class. Either way
+- **Raw layer**, package-private. One method per C symbol, with a signature that matches the header exactly. No
+  interpretation, no cleverness. Generated by jextract, or listed by hand in one `Bindings` class. Either way,
   mechanical.
 - **Public layer.** `byte[]`, `Optional`, records, exceptions, `Path`. No `MethodHandle`, no restricted methods,
   no arenas the caller has to know about, and no `MemorySegment` outside the tiers that declare one ([Item 13](#item-13)).
 
-A mechanical raw layer is a precondition, not a convenience. Let interpretation creep in, a null check here, a
-length fixup there, and within a year nobody can tell which layer owns the semantics.
+A mechanical raw layer is a requirement, not a convenience. Let interpretation creep in, a null check here, a
+length fix there, and soon nobody can tell which layer owns the meaning.
 
-A small example of the boundary doing real work: rocksdb-ffm takes `java.nio.file.Path` everywhere the C API
-takes `const char*` for a filesystem location. `Path` composes with the rest of `java.nio.file` and makes
-"absolute or relative?" someone else's already-solved problem.
+Here is a small example of the boundary doing real work. rocksdb-ffm takes `java.nio.file.Path` everywhere the C
+API takes a `const char*` file path. `Path` works with the rest of `java.nio.file`, and "absolute or relative?"
+becomes a problem someone else already solved.
 
-More of the same from rocksdb-ffm, each one a C type replaced by the Java type that already carries the rule:
+More from rocksdb-ffm. Each one replaces a C type with a Java type that already carries the rule:
 
-- `Duration` where `c.h` takes `int ttl_seconds` (`openTtl`): no unit to get wrong, and a negative or oversized
-  value is rejected once, in the wrapper.
+- `Duration` where `c.h` takes `int ttl_seconds` (`openTtl`): no unit to get wrong, and a negative or too-large value is rejected once, in the wrapper.
 - `boolean` where `c.h` takes `unsigned char` for a flag (`setCreateIfMissing`).
 - An enum where `c.h` takes an `int` from an anonymous enum (`CompressionType`, `CompactionStyle`); [Item 12](#item-12) is
   the bitmask version.
 - `byte[]`, `null` for a missing key, where `c.h` returns `char*` plus a length out-param.
 
-Each turns a convention the caller had to remember into a type the compiler checks, the same argument as
-[Your Compiler Is Already Part of Your Security Team](https://dfa1.github.io/articles/your-compiler-is-already-part-of-your-security-team.html).
+Each one turns a rule the caller had to remember into a type the compiler checks. It is the same argument as in
+[Your Compiler Is Already Part of Your Security
+Team](https://dfa1.github.io/articles/your-compiler-is-already-part-of-your-security-team.html).
 
 **Sources and examples**
 
@@ -1023,9 +1029,9 @@ Each turns a convention the caller had to remember into a type the compiler chec
 
 ### Item 12: Give a bitmask its own enum, and fold it back at one boundary {#item-12}
 
-[Item 11](#item-11) is about *where* interpretation lives. This one is about a translation that recurs often enough to earn
-its own treatment: the C API takes a plain integer where the natural Java type is a set of named constants.
-lmdb-ffm's environment flags are OR-able bits from `lmdb.h`:
+[Item 11](#item-11) is about *where* interpretation lives. This item covers one translation that comes up often
+enough to earn its own item. The C API takes a plain integer, where the natural Java type is a set of named
+constants. lmdb-ffm's environment flags are bits from `lmdb.h` that you OR together:
 
 ```java
 public enum LmdbEnvFlag implements LmdbFlag {
@@ -1049,10 +1055,10 @@ public enum LmdbEnvFlag implements LmdbFlag {
 }
 ```
 
-The public layer takes a `Set<LmdbEnvFlag>`. `EnumSet.of(LmdbEnvFlag.RDONLY, LmdbEnvFlag.NOSUBDIR)` reads at
-the call site the way the LMDB manual describes the flags, not as a `NOSUBDIR | RDONLY` expression whose
-precedence the caller has to get right. One shared interface folds the set back into the single native
-`unsigned int` the raw layer needs:
+The public layer takes a `Set<LmdbEnvFlag>`. `EnumSet.of(LmdbEnvFlag.RDONLY, LmdbEnvFlag.NOSUBDIR)` reads the way
+the LMDB manual describes the flags. The compiler also rejects an `LmdbDbiFlag` where an environment flag belongs,
+which a `NOSUBDIR | RDONLY` `int` can't do. One shared interface folds the set back into the single `unsigned int`
+the raw layer needs:
 
 ```java
 interface LmdbFlag {
@@ -1070,10 +1076,10 @@ interface LmdbFlag {
 }
 ```
 
-`toBits` and `fromBits` are the only two places in the codebase that know these values are `int`s at all.
-`LmdbDbiFlag` and `LmdbWriteFlag` implement the same interface and get both directions for free. rocksdb-ffm
-has the simpler version of the same idea: `CompressionType` maps one-to-one onto `rocksdb_*_compression`, so
-there is no bitmask to fold, just `getValue()` going out and `fromValue(int)` coming back.
+`toBits` and `fromBits` are the only two places in the codebase that treat a set of flags as an `int`.
+`LmdbDbiFlag` and `LmdbWriteFlag` implement the same interface and get both directions for free. rocksdb-ffm has a
+simpler version of the same idea. `CompressionType` maps one-to-one onto `rocksdb_*_compression`, so there is no
+bitmask to fold. There is just `getValue()` going out and `fromValue(int)` coming back.
 
 At the call site the caller passes the set, and the wrapper folds it once, right before the downcall:
 
@@ -1103,11 +1109,11 @@ public LmdbEnv open(Path path, Set<LmdbEnvFlag> flags) {
 
 ### Item 13: Expose zero-copy as a declared tier, never as a leak {#item-13}
 
-"No `MemorySegment` in public signatures" is the right default and the wrong absolute rule. Some callers *want*
-the segment, to stream to a socket or feed another native library, and a `byte[]` copy is exactly the cost they
+"No `MemorySegment` in public signatures" is the right default, but a bad absolute rule. Some callers *want* the
+segment, to stream it to a socket or pass it to another native library. A `byte[]` copy is exactly the cost they
 came to avoid.
 
-The three copying tiers below are `rocksdb_get`; the scoped one is `rocksdb_get_pinned` from [Item 3](#item-3):
+The three copying tiers below use `rocksdb_get`. The scoped one uses `rocksdb_get_pinned` from [Item 3](#item-3):
 
 | Tier | Signature | Copy | Caller obligation |
 |---|---|---|---|
@@ -1116,10 +1122,10 @@ The three copying tiers below are `rocksdb_get`; the scoped one is `rocksdb_get_
 | `MemorySegment` | `CopyResult get(MemorySegment key, MemorySegment value)` | into the caller's segment | provide it, own its arena |
 | scoped | `<R> R get(MemorySegment key, Mapper<R> fn)` | none | read inside the callback |
 
-The interesting one is the last. The zero-copy tier doesn't hand a segment back; it passes a read-only view
-*into* a callback, and the arena behind it closes the moment the callback returns. Keeping the view
-isn't undefined behavior, it is an `IllegalStateException`, or `WrongThreadException` if smuggled to another
-thread. The library enforces the rule; the caller doesn't have to remember it.
+The last one is the interesting one. The zero-copy tier doesn't return a segment. It passes a read-only view *into*
+a callback, and the arena behind it closes as soon as the callback returns. Using the view after that isn't
+undefined behavior. It throws `IllegalStateException`, or `WrongThreadException` if the view was passed to another
+thread. The library enforces the rule, so the caller doesn't have to remember it.
 
 ```java
 try (var db = RocksDB.openReadOnly(dir); Arena arena = Arena.ofConfined()) {
@@ -1128,17 +1134,16 @@ try (var db = RocksDB.openReadOnly(dir); Arena arena = Arena.ofConfined()) {
 }
 ```
 
-The lambda gets a read-only `MemorySegment` pointing straight into RocksDB's pinned slice. Copy out what you
-need and return it; `get` returns that result, or `null` when the key is absent. Keep `view` for later and the
-next access throws.
+The lambda gets a read-only `MemorySegment` pointing straight into RocksDB's pinned slice. Copy out what you need
+and return it. `get` returns that result, or `null` when the key is missing.
 
 The workable rule is narrower:
 
 > A `MemorySegment` may appear in a public signature only where the signature itself pins its lifetime: a
 > buffer the caller already owns, or an argument to a callback that ends when the call does.
 
-The same reasoning applies to zstd-ffm's zero-copy path and zstd's streaming API, where the natural unit is a
-pair of segments rather than an array.
+The same reasoning applies to zstd-ffm's zero-copy path and to zstd's streaming API. There, the natural unit is a
+pair of segments, not an array.
 
 **Sources and examples**
 
@@ -1157,19 +1162,18 @@ static final MethodHandle COMPRESS =
                 FunctionDescriptor.of(SIZE_T, ADDRESS, SIZE_T, ADDRESS, SIZE_T, JAVA_INT));
 ```
 
-Not style: a `static final` `MethodHandle` is a constant to C2, which sees through it and inlines the downcall
-stub.
+This isn't style. C2 treats a `static final` `MethodHandle` as a constant, sees through it, and inlines the
+downcall stub.
 
-The same applies to `VarHandle`s derived from layouts, and to `FunctionDescriptor`s if you are building them at
+The same applies to `VarHandle`s made from layouts. It also applies to `FunctionDescriptor`s, if you build them at
 call time (don't). One caveat: zstd-ffm wraps its calls in `NativeCall.checkReturnValue(() -> ... invokeExact ...)`
-([Item 16](#item-16)), which funnels many call sites through one shared helper. Don't assume C2 inlines through that
-wrapper. Measure it on its own if you are chasing the last bit of overhead; restructure only when a profile
-names it.
+([Item 16](#item-16)). That sends many call sites through one shared helper. Don't assume C2 inlines through it. If
+you are chasing the last bit of overhead, measure it on its own. Change the code only when a profile points at it.
 
-zstd's own header makes the complementary point: through a foreign function interface, "it's not rare that
-performance ends being spent more into the interface, rather than compression itself", and it recommends buffers
-"as large as practical" to cut round trips. FFM makes each crossing cheaper, not free. Batching at
-the API level is still the biggest lever.
+zstd's own header makes the related point. Through a foreign function interface, "it's not rare that performance
+ends being spent more into the interface, rather than compression itself". It recommends buffers "as large as
+practical" to cut round trips. FFM makes each crossing cheaper, not free. Batching at the API level still gives the
+biggest win.
 
 **Sources and examples**
 
@@ -1178,14 +1182,13 @@ the API level is still the biggest lever.
 
 ### Item 15: Link a downcall as `critical` only if it never blocks and never calls back {#item-15}
 
-`Linker.Option.critical` skips the JVM's thread-state transition around a downcall, on the assumption that the
-native call is short and never re-enters Java. Both halves of that assumption can fail, and the two failures look
-nothing alike.
+`Linker.Option.critical` skips the JVM's thread-state change around a downcall. It assumes the native call is short
+and never calls back into Java. Both halves of that assumption can fail, and the two failures look nothing alike.
 
-**It must never call back into Java.** lmdb-ffm broke this: a custom `LmdbComparator`, installed via
-`mdb_set_compare`, runs as an upcall from inside LMDB's own B+tree search, that is, from inside the very
-`mdb_get`/`mdb_cursor_get` call linked as critical. The result isn't a segfault but a VM-level guarantee failure,
-because HotSpot's own bookkeeping assumed the thread never left native code:
+**It must never call back into Java.** lmdb-ffm broke this rule. A custom `LmdbComparator`, installed with
+`mdb_set_compare`, runs as an upcall from inside LMDB's B+tree search. That search runs inside the same
+`mdb_get`/`mdb_cursor_get` call that was linked as critical. The result isn't a segfault but a failed VM check,
+because HotSpot assumed the thread never left native code:
 
 ```
 # Internal Error (upcallLinker.cpp:77)
@@ -1193,30 +1196,30 @@ because HotSpot's own bookkeeping assumed the thread never left native code:
 #     wrong thread state for upcall
 ```
 
-**It must never block.** Skipping the transition also means the JVM cannot bring that thread to a safepoint
-while the critical call runs. The upcall crash above is loud and immediate; this one is quiet and more likely. A
-critical `mdb_get` that page-faults on a memory-mapped database bigger than RAM blocks in the kernel waiting on
-disk, unable to safepoint, and every other thread waiting on a GC stalls until it returns. This is why `critical`
-looks most tempting on exactly the calls it is least safe for: a hot read path into a large mmap'd file is both
-the biggest performance win and the biggest blocking-I/O risk in the same call.
+**It must never block.** Skipping the state change also means the JVM can't bring that thread to a safepoint while
+the critical call runs. The upcall crash above is loud and immediate. This one is quiet, and more likely. Say a
+critical `mdb_get` page-faults on a memory-mapped database bigger than RAM. It blocks in the kernel, waiting on
+disk, and can't reach a safepoint. Every other thread waiting on a GC stalls until it returns. The trap is that
+`critical` looks best on exactly the calls where it is least safe. A hot read path into a large mmap'd file is both
+the biggest speed win and the biggest blocking risk.
 
 **Sources and examples**
 
-- [Don't call the critical mdb_get/mdb_cursor_get through a comparator](https://github.com/dfa1/lmdb-ffm/pull/14), lmdb-ffm PR #14: the fix links the symbol twice, once critical and once plain, and switches to the plain handle for the rest of the environment's life once a comparator is installed.
+- [Don't call the critical mdb_get/mdb_cursor_get through a comparator](https://github.com/dfa1/lmdb-ffm/pull/14), lmdb-ffm PR #14: the fix links the symbol twice, once critical and once plain. Once a comparator is installed, the environment uses the plain handle from then on.
 - [`Linker.Option.critical`](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/foreign/Linker.Option.html) javadoc, JDK 25.
 
 ## Errors {#errors}
 
-Failures cross the Java/C boundary in two directions: C reports one to Java ([Item 16](#item-16)), and Java code that
-C calls fails inside a native frame ([Item 17](#item-17)). Each item has one rule, and each rule decides who gets to see the failure.
+Failures cross the Java/C boundary in two directions. C reports a failure to Java ([Item 16](#item-16)). Or Java
+code called by C fails inside a native frame ([Item 17](#item-17)). Each item has one rule, and each rule decides
+who sees the failure.
 
 ### Item 16: Translate every C error convention at a single boundary {#item-16}
 
-The C conventions for reporting failure could hardly be more different, and the Java answer is the same for all
-of them.
+The three libraries report failure in very different ways. The Java answer is the same for all of them.
 
-**RocksDB** uses an out-param: the `char** errptr` in `rocksdb_get` above, set to a malloc'd message on failure,
-NULL on success, and the last parameter of nearly every function in `c.h`.
+**RocksDB** uses an out-param: the `char** errptr` in `rocksdb_get` ([Item 2](#item-2)). It is set to a malloc'd
+message on failure and to NULL on success. It is the last parameter of nearly every function in `c.h`.
 
 ```java
 public static void checkError(MemorySegment errHolder) {
@@ -1227,16 +1230,16 @@ public static void checkError(MemorySegment errHolder) {
 }
 ```
 
-**Zstandard** encodes errors in the return value: a `size_t` whose error codes sit at the top of the range,
-tested with `ZSTD_isError` and named with `ZSTD_getErrorName`.
+**Zstandard** puts errors in the return value. The `size_t` error codes sit at the top of the range. `ZSTD_isError`
+tests for them, and `ZSTD_getErrorName` names them.
 
 ```c
 unsigned    ZSTD_isError(size_t result);
 const char* ZSTD_getErrorName(size_t result);
 ```
 
-**Ownership:** no pointers change hands at all. The string `ZSTD_getErrorName` returns is a static literal owned
-by the library forever, never freed by either side.
+**Ownership:** no pointers change hands. `ZSTD_getErrorName` returns a static string that the library owns forever.
+Neither side frees it.
 
 ```java
 static boolean isError(long code) {
@@ -1248,24 +1251,23 @@ static boolean isError(long code) {
 }
 ```
 
-**LMDB** returns an `int` from most calls: zero on success, an error code otherwise, with `mdb_strerror`
-turning the code into text.
+**LMDB** returns an `int` from most calls: zero on success, an error code otherwise. `mdb_strerror` turns the code
+into text.
 
-Different mechanics, same shape: **one helper at the boundary converts the C convention into a typed Java
-exception, so no caller ever sees the convention.** The convention varies; the boundary doesn't.
+Different mechanics, same shape: **one helper at the boundary turns the C convention into a typed Java exception,
+so no caller ever sees the convention.** The convention changes; the boundary doesn't.
 
-**The message string is a separate decision.** `mdb_strerror` and RocksDB's `errptr` message both arrive as a
-`char*` to a NUL-terminated C string with no out-param telling Java how long it is. Unlike [Item 2](#item-2)'s `vallen`,
-there is nothing to `reinterpret` against. The two bindings look almost identical; the ownership underneath them
-is opposite:
+**The message string is a separate decision.** `mdb_strerror` and RocksDB's `errptr` both give a `char*` to a
+NUL-terminated C string. No out-param tells Java how long it is. Unlike [Item 2](#item-2)'s `vallen`, there is no
+length to `reinterpret` with. The two bindings look almost the same, but their ownership is opposite:
 
 ```c
 char* mdb_strerror(int err);
 ```
 
-**Ownership:** none. For a non-negative `err`, LMDB delegates straight to the platform's `strerror(3)`;
-otherwise it returns one of its own error strings. Either way the string is static, owned by the library or the
-C runtime for the life of the process, and the caller must never free it.
+**Ownership:** none. For a positive `err` (an `errno` value), LMDB calls the platform's `strerror(3)`. Otherwise it
+returns one of its own error strings. Either way the string is static. The library or the C runtime owns it for the
+life of the process, and the caller must never free it.
 
 ```java
 @SuppressWarnings("restricted") // reinterpret needed to read a C string of unknown length
@@ -1279,14 +1281,14 @@ private static String errorMessage(int code) {
 }
 ```
 
-`reinterpret(Long.MAX_VALUE)` is [Item 3](#item-3) without the arena or cleanup: `Long.MAX_VALUE` isn't a real
-length, it only lets `getString` scan for the NUL instead of failing the bounds check on byte zero. It says "trust
-me, there is a NUL in there", which is all a bare `const char*` promises. One trap: `strerror(3)`'s buffer is only as
-thread-safe as the platform call, so a concurrent `mdb_strerror` can overwrite it mid-copy. Copying in the same
-expression that reads the pointer narrows that window, not closes it.
+`reinterpret(Long.MAX_VALUE)` is [Item 3](#item-3) without the arena or the cleanup. `Long.MAX_VALUE` isn't a real
+length. It just lets `getString` scan for the NUL instead of failing the bounds check on byte zero. It says "trust
+me, there is a NUL in there", which is all a bare `const char*` promises. One trap: `strerror(3)`'s buffer is only
+as thread-safe as the platform's version of the call. A concurrent `mdb_strerror` can overwrite it during the copy.
+Copying in the same expression that reads the pointer makes that window smaller, but doesn't close it.
 
-RocksDB's version looks the same, but its pointer came out of an `errptr` slot ([Item 2](#item-2)), which only holds
-a message RocksDB `malloc`'d for this one call:
+RocksDB's version looks the same. But its pointer came from an `errptr` slot ([Item 2](#item-2)), and that slot
+only ever holds a message RocksDB `malloc`'d for this one call:
 
 ```java
 static String toJavaString(MemorySegment ptr) {
@@ -1296,19 +1298,18 @@ static String toJavaString(MemorySegment ptr) {
 }
 ```
 
-**The ownership decision is made at the C API boundary, not from the shape of the string.** rocksdb-ffm keeps a
-`toBorrowedJavaString`, identical minus `free(ptr)`, for strings that are *not* `errptr` output, such as a pointer
-into an `std::string` owned by its parent object.
+**Decide ownership from the C API, not from the shape of the string.** rocksdb-ffm also has a
+`toBorrowedJavaString`. It is the same method without `free(ptr)`, for strings that are *not* `errptr` output, such
+as a pointer into an `std::string` owned by a parent object.
 
 Related translations belong in the same place:
 
-- **Sentinel returns.** `-1`/`NULL` become an exception when they mean failure, `null` or `Optional.empty()`
-  when they mean "legitimately absent". That is a per-function judgment call (`rocksdb_get` returning NULL is a missing
-  key, not an error), not a mechanical rule.
+- **Special return values.** `-1` or `NULL` become an exception when they mean failure. They become `null` or
+  `Optional.empty()` when they mean "nothing there". You decide per function, not by a mechanical rule:
+  `rocksdb_get` returning NULL is a missing key, not an error.
 - **Multiple out-params collapse into one value.** `(value, length, found)` becomes one `byte[]`, or `null`.
-- **errno** is captured with `Linker.Option.captureCallState("errno")` on the raw side and translated on the
-  public side. Reading it any other way after the downcall is a race; the JVM may have made syscalls of its own
-  in between.
+- **errno** is captured with `Linker.Option.captureCallState("errno")` on the raw side, and translated on the
+  public side. Reading it any other way after the downcall is a race. The JVM may make its own syscalls in between.
 
 **Sources and examples**
 
@@ -1317,12 +1318,12 @@ Related translations belong in the same place:
 
 ### Item 17: Never let an exception escape an upcall {#item-17}
 
-[Item 10](#item-10) keeps an upcall stub alive; this item is about what runs inside it. The example is a custom comparator:
-LMDB and RocksDB call back into Java to order keys, in the middle of `mdb_get` or a compaction.
+[Item 10](#item-10) keeps an upcall stub alive. This item is about what runs inside it. The example is a custom
+comparator. LMDB and RocksDB call back into Java to order keys, in the middle of `mdb_get` or a compaction.
 
-An upcall is Java code called by a native frame, and there is nowhere for an exception to go: it can't unwind
-through C frames, so the VM exits instead. `Linker`'s javadoc names it, along with a function-pointer type
-mismatch, as the documented upcall hazards.
+An upcall is Java code called from a native frame. An exception has nowhere to go: it can't unwind through C
+frames, so the VM exits instead. `Linker`'s javadoc documents this hazard, along with a function-pointer type
+mismatch.
 
 Without a guard, any exception from the delegate takes down the VM:
 
@@ -1333,48 +1334,55 @@ int compare(MemorySegment a, MemorySegment b) {
 }
 ```
 
-Every upcall body is therefore a `try`/`catch (Throwable)` that converts the failure into something the C side
-understands:
+So every upcall body is a `try`/`catch (Throwable)` that turns the failure into something the C side understands:
 
 ```java
-// RIGHT: catch everything, stash the failure, return a value the C side tolerates
-private final ThreadLocal<Throwable> failure = new ThreadLocal<>();
+// RIGHT: catch everything, stash the failure, rethrow once the downcall returns
+final class GuardedComparator {
 
-int compare(MemorySegment a, MemorySegment b) {
-    try {
-        return delegate.compare(a, b);
-    } catch (Throwable t) {
-        failure.set(t);
-        return 0;
+    private final ThreadLocal<Throwable> failure = new ThreadLocal<>();
+    private final Comparator<MemorySegment> delegate;
+
+    // the upcall: LMDB calls it from inside mdb_get, on the caller's thread
+    int compare(MemorySegment a, MemorySegment b) {
+        try {
+            return delegate.compare(a, b);
+        } catch (Throwable t) {
+            failure.set(t);
+            return 0;                       // a value the C side tolerates
+        }
+    }
+
+    // the downcall that can trigger it
+    int get(MemorySegment txn, int dbi, MemorySegment key, MemorySegment data) throws Throwable {
+        int rc = (int) Bindings.GET.invokeExact(txn, dbi, key, data);
+        Throwable t = failure.get();
+        if (t != null) {
+            failure.remove();
+            throw rethrow(t);               // rc is discarded: it was computed from a wrong comparison
+        }
+        return rc;
     }
 }
 ```
 
 The stash is per thread: many readers can call `mdb_get` through the same comparator, and a shared field would
-let one thread rethrow another's failure. It is read back at the call site, once the downcall that triggered
-the upcall has returned:
+let one thread rethrow another's failure.
 
-```java
-// after the downcall returns
-Throwable t = failure.get();
-if (t != null) {
-    failure.remove();
-    throw rethrow(t);
-}
-```
-
-lmdb-ffm's shipped comparator ([Item 10](#item-10)) stops at the first half: it prints the stack trace and returns 0. The
-per-thread stash and rethrow above is the next step, not landed code.
+lmdb-ffm's shipped comparator ([Item 10](#item-10)) does only the first half: it prints the stack trace and returns
+0. The per-thread stash and rethrow above is the next step, not shipped code.
 
 Two decisions hide in that catch block:
 
-- **What to return.** The C side keeps running after the upcall, so return something it tolerates. `0` tells
-  the B-tree the two keys are equal, which is wrong; that is why the stashed failure is checked as soon as the
-  downcall returns, and the downcall's result is discarded.
-- **Where the exception goes.** When the upcall runs on the thread that made the downcall, as LMDB's comparator
-  does inside `mdb_get`, stash it per thread and rethrow once the downcall returns: [Item 16](#item-16)'s boundary, in the
-  other direction. When it runs on a native-owned thread, as RocksDB's compaction does, no Java caller is
-  waiting; the failure has to go to a logger or be recorded for the next call that can report it.
+- **What to return.** The C side keeps running after the upcall, so return something it can handle. `0` tells the
+  B-tree that the two keys are equal, which is wrong. That is why the stashed failure is checked as soon as the
+  downcall returns, and the downcall's result is thrown away. In a write transaction, that is not enough. A put may
+  already have placed a key based on that wrong answer, so the transaction must be aborted too.
+- **Where the exception goes.** Sometimes the upcall runs on the thread that made the downcall, as LMDB's
+  comparator does inside `mdb_get`. Then stash it per thread and rethrow once the downcall returns: [Item
+  16](#item-16)'s boundary, in the other direction. Sometimes it runs on a thread owned by native code, as in
+  RocksDB's compaction. Then no Java caller is waiting. The failure has to go to a logger, or be saved for the next
+  call that can report it.
 
 **Sources and examples**
 
@@ -1386,27 +1394,28 @@ Two decisions hide in that catch block:
 ### Item 18: Let the caller grant native access {#item-18}
 
 `SymbolLookup.libraryLookup`, `reinterpret`, `Linker.upcallStub` and `Linker.downcallHandle` are *restricted*
-methods: misused, they can crash the JVM, so the JDK only lets a module call them once it has been granted native
-access. Without the grant the JVM prints a warning today, and [JEP 472](https://openjdk.org/jeps/472) states the
-intent to turn it into an error.
+methods. Used wrongly, they can crash the JVM. So the JDK only lets a module call them after it has been granted
+native access. Without the grant, the JVM prints a warning today. [JEP 472](https://openjdk.org/jeps/472) says the
+plan is to make it an error.
 
-The grant can't come from the library. It is a launcher decision, made by whoever starts the JVM, so all three
-READMEs say the same thing:
+The grant can't come from the library. Whoever starts the JVM makes that decision, so all three READMEs say the
+same thing:
 
 ```
 Run with --enable-native-access=ALL-UNNAMED
 ```
 
-That flag is a blanket: every class on the classpath gets native access, including dependencies that never asked
-for it. lmdb-ffm ships real named modules (`module-info.java`) so a modular application can grant it narrowly:
+That flag covers everything. Every class on the classpath gets native access, including dependencies that never
+asked for it. lmdb-ffm ships real named modules (`module-info.java`), so a modular application can grant access to
+just that module:
 
 ```
 java --module-path <mods> --enable-native-access=io.github.dfa1.lmdb -m com.example.app/com.example.app.Main
 ```
 
-A jar's manifest can carry `Enable-Native-Access: ALL-UNNAMED`, but the JDK honors it only for the jar launched
-with `java -jar`, and a library on someone else's classpath can't edit that manifest. So a library has two
-levers: document the flag, and ship named modules so the grant can be narrow.
+A jar's manifest can carry `Enable-Native-Access: ALL-UNNAMED`. But the JDK reads it only for the jar started with
+`java -jar`, and a library on someone else's classpath can't edit that manifest. So a library can do two things:
+document the flag, and ship named modules so the grant can be narrow.
 
 **Sources and examples**
 
@@ -1414,49 +1423,48 @@ levers: document the flag, and ship named modules so the grant can be narrow.
 
 ### Item 19: Extract the bundled library once, into a directory only you can write {#item-19}
 
-The dynamic loader opens files by path, and an entry inside a jar isn't one, so a library bundled in a jar has
-to be copied to disk before `SymbolLookup.libraryLookup` can load it. None of the three projects lets a caller
-point at an arbitrary path. A configurable `-Dlib.path` would mean loading whatever file a caller, or anyone who
-can set a system property, names, which is native code execution inside the JVM process. All three extract their
-own bundled library from a native-classifier jar on the classpath instead, once, at class-init time:
+The dynamic loader opens files by path, and an entry inside a jar has no path. So a library bundled in a jar must
+be copied to disk before `SymbolLookup.libraryLookup` can load it. None of the three projects lets a caller point
+at any path they like. A `-Dlib.path` setting would load whatever file is named by the caller, or by anyone who can
+set a system property. That means running their native code inside the JVM. Instead, all three extract their own
+bundled library from a native-classifier jar on the classpath. They do it once, when the class loads:
 
 ```java
 private static final SymbolLookup LIB = SymbolLookup.libraryLookup(resolveLibPath(), Arena.ofAuto());
 ```
 
-Use `Arena.ofAuto()` here. The library has to outlive every downcall handle bound against it for the life of the
-process, and there is no natural point at which "close" would mean anything. So the real choice is between an
-auto arena nobody closes and the global arena, which is never closed by design; the auto arena also lets the
-library unload with its class loader.
+Use `Arena.ofAuto()` here. The library must outlive every downcall handle bound to it, and there is no natural
+point where "close" would mean anything. So the real choice is between an auto arena that nobody closes, and the
+global arena, which can never be closed. The auto arena also lets the library unload with its class loader.
 
 What happens to the extracted *file* depends on the OS:
 
-- **Linux and macOS: a fresh owner-only temp directory per run.** Extract into an `rwx------` directory and
-  `deleteOnExit()` it. The owner-only permission is the point: on a shared machine, it closes the window
-  between extraction and `dlopen` in which another local user could swap the file for their own. POSIX lets a
-  process delete a library it has loaded, so nothing lingers.
-- **Windows: a file named after its hash.** A loaded DLL stays locked for the life of the process, so
-  `deleteOnExit()` silently fails, and a fresh temp-file name every run leaks a copy per run. Name the file
-  after the SHA-256 of its bytes instead and move it into place atomically. A second run of the same version
-  reuses the file the first run still holds open, so nothing new leaks; an upgrade gets a new hash, so it can't
-  collide with an older process still running; and if another process's move wins the race, use whatever is
-  already there.
+- **Linux and macOS: a fresh owner-only temp directory per run.** Extract into an `rwx------` directory, and call
+  `deleteOnExit()` on it. The owner-only permission is the point. On a shared machine, another local user could
+  swap the file between extraction and `dlopen`. The permission stops that. POSIX lets a process delete a library
+  it has loaded, so nothing is left behind.
+- **Windows: a file named after its hash.** A loaded DLL stays locked while the process runs, so `deleteOnExit()`
+  silently fails. A new temp-file name on every run leaks one copy per run. Instead, name the file after the
+  SHA-256 of its bytes, and move it into place atomically. A second run of the same version reuses the file, even
+  while the first run still holds it open, so nothing new leaks. An upgrade gets a new hash, so it can't clash with
+  an older process that is still running. And if another process's move wins the race, use the file that is already
+  there.
 
-**What protects the file.** Between extraction and `dlopen`, whoever can write to that file runs code inside
-your JVM, so the defense is controlling who can write there. In order of strength:
+**What protects the file.** Between extraction and `dlopen`, anyone who can write to that file can run code inside
+your JVM. So the defense is to control who can write there. From strongest to weakest:
 
-1. **A private directory.** Create it yourself, owner-only (`rwx------`), per user: other users can't create,
-   replace, or rename anything inside it. With a private directory the file's name hardly matters. On Windows
-   use a per-user location, such as the user's local app-data directory, not the shared temp directory.
+1. **A private directory.** Create it yourself, owner-only (`rwx------`), one per user. Other users can't create,
+   replace, or rename anything inside it. With a private directory, the file's name hardly matters. On Windows, use
+   a per-user location such as the local app-data directory, not the shared temp directory.
 2. **Exclusive creation.** Create the file with `CREATE_NEW` and owner-only permissions, so nobody can plant a
    file at that path first.
-3. **An unpredictable name.** A bonus, not a defense: a random name in a directory others can write to protects
-   nothing without the two steps above.
+3. **A random name.** A bonus, not a defense. Without the two steps above, a random name in a directory others can
+   write to protects nothing.
 
-The hash-named file can't have a random name, since a stable name is the point. It relies on step 1, and it
-re-hashes an existing file before loading it. The hash check alone is not enough: in a writable directory the
-file can be swapped between the check and `dlopen`. Treat the hash as a second layer on top of the private
-directory, never a replacement for it.
+The hash-named file can't have a random name, because a stable name is the point. It relies on step 1, and it
+re-hashes an existing file before loading it. The hash check alone is not enough. In a directory others can write
+to, the file can be swapped between the check and `dlopen`. Treat the hash as a second layer on top of the private
+directory, never as a replacement for it.
 
 Linux and macOS: a private directory, exclusive creation, nothing left behind:
 
@@ -1494,8 +1502,8 @@ static Path extractWindows(byte[] lib, Path userDir) throws IOException {   // e
 }
 ```
 
-`sha256` is `HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes))`. The two snippets
-are a sketch of the approach, not code copied from the projects.
+`sha256` is `HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes))`. The two snippets sketch
+the approach. They are not copied from the projects.
 
 **Sources and examples**
 
@@ -1503,16 +1511,16 @@ are a sketch of the approach, not code copied from the projects.
 
 ### Item 20: Test the ownership rules, not just the happy path {#item-20}
 
-Ownership and order of operations are where an FFM binding breaks, so test them carefully. A mistake there
-doesn't throw: closing a parent before its child, or using a handle after `close()`, is a use-after-free in
-native code, and the JVM dies with a `SIGSEGV` and an `hs_err_pid` file instead of a stack trace. The happy path
-returning the right bytes is the easy part. The tests split cleanly by what they need in order to run at all.
+An FFM binding breaks on ownership and on the order of operations. A mistake there doesn't throw. Closing a parent
+before its child, or using a handle after `close()`, is a use-after-free in native code. The JVM dies with a
+`SIGSEGV` and an `hs_err_pid` file, not a stack trace. Getting the right bytes on the happy path is the easy part.
+The tests fall into groups by what they need to run at all.
 
-**Concurrency and ownership invariants need no native library.** [Item 4](#item-4)'s whole argument, that `close()`
-releases its native resource exactly once no matter how many times or from how many threads it is called, is a
-claim about `NativeObject`'s own Java code, not about LMDB or RocksDB. lmdb-ffm tests it that way: a fake
-`NativeObject` subclass records how many times its `tryClose` ran, raced from 32 threads through a
-`CountDownLatch` barrier so they all call `close()` at once:
+**Thread-safety and ownership rules need no native library.** [Item 4](#item-4) claims that `close()` releases its
+native resource exactly once, however many times and from however many threads it is called. That is a claim about
+`NativeObject`'s own Java code, not about LMDB or RocksDB. lmdb-ffm tests it that way. A fake `NativeObject`
+subclass counts how many times its `tryClose` ran. 32 threads wait on a `CountDownLatch`, then all call `close()`
+at once:
 
 ```java
 @Test
@@ -1524,27 +1532,32 @@ void concurrentCloseReleasesExactlyOnce() throws Exception {
 }
 ```
 
-No `Arena`, no downcall, no real pointer; `POINTER` is a `MemorySegment` that is never dereferenced. That is
-what makes this a *unit* test of the ownership machinery rather than an integration test of LMDB: it runs in
-milliseconds, on every platform, with no native library to link against, and it would catch a regression in the
-atomic-swap logic long before a flaky native crash would.
+No `Arena`, no downcall, no real pointer: `POINTER` is a `MemorySegment` that is never dereferenced. That makes
+this a *unit* test of the ownership code, not an integration test of LMDB. It runs in milliseconds, on every
+platform, with no native library to link. And it catches a bug in the atomic swap long before a random native crash
+would.
 
-**An ownership tree needs one test per edge, against the real library.** The registration rule from [Item 6](#item-6)
-lives at every call site that creates a child, not in `NativeObjectWithChildren`, so a unit test of the base
-class can't see a child that forgot to register. rocksdb-ffm's `TransactionIsChildOfDbTest` runs the same
-scenarios over both transaction types: parent closed first, child closed first, parent closed twice, fifty
-children coming and going, a grandchild (an iterator or a snapshot) closed with its transaction, and the parent
-closed with the whole chain still open. Each asserts `IllegalStateException` on the child afterward, not merely
-"didn't crash". That assertion is what makes the test writable at all: a use-after-free is a nondeterministic
-crash, but a registered child turns it into a deterministic exception you can put an `assertThat`
-on.
+**An ownership tree needs one test per edge, against the real library.** The registration rule from [Item
+6](#item-6) lives at every call site that creates a child, not in `NativeObjectWithChildren`. So a unit test of the
+base class can't see a child that forgot to register. rocksdb-ffm's `TransactionIsChildOfDbTest` runs the same
+cases on both transaction types:
 
-**Fault injection has to happen at a boundary the C API exposes, not one you invent.** RocksDB's C API has no
-callback-based custom `Env`, so there is no extension point to hand it a fake filesystem that fails on command.
-Mocking one would test the mock, not the binding. rocksdb-ffm injects a real fault instead: it revokes write
-permission on the database directory and lets the next flush hit a genuine `EACCES` from the
-OS. The binding either turns that into a `RocksDBException` correctly or it doesn't; there is
-no simulated layer in between to get subtly wrong.
+- parent closed first;
+- child closed first;
+- parent closed twice;
+- fifty children coming and going;
+- a grandchild (an iterator or a snapshot) closed with its transaction;
+- the parent closed with the whole chain still open.
+
+Each case checks for `IllegalStateException` on the child afterward, not just "didn't crash". That check is what
+makes the test possible at all. A use-after-free crashes at random. A registered child turns it into a predictable
+exception that you can put an `assertThat` on.
+
+**Inject faults at a boundary the C API exposes, not one you invent.** RocksDB's C API has no callback-based custom
+`Env`. So there is no way to hand it a fake filesystem that fails on command. Mocking one would test the mock, not
+the binding. rocksdb-ffm injects a real fault instead. It removes write permission on the database directory, and
+the next flush gets a real `EACCES` from the OS. The binding either turns that into a `RocksDBException` or it
+doesn't. There is no fake layer in between to get subtly wrong.
 
 **Sources and examples**
 
@@ -1552,20 +1565,23 @@ no simulated layer in between to get subtly wrong.
 - [`TransactionIsChildOfDbTest`](https://github.com/dfa1/rocksdb-ffm/blob/main/core/src/test/java/io/github/dfa1/rocksdbffm/TransactionIsChildOfDbTest.java), rocksdb-ffm.
 - [`FaultInjectionTest`](https://github.com/dfa1/rocksdb-ffm/blob/main/core/src/test/java/io/github/dfa1/rocksdbffm/FaultInjectionTest.java), rocksdb-ffm.
 
+## Implementation notes {#implementation-notes}
+
+Not patterns: how these projects build and ship the native side.
+
 ### Item 21: Ship one Java artifact and cross-compile the native library with Zig {#item-21}
 
-Half of what makes JNI bindings hard to maintain isn't the C glue, it is shipping a compiled shim per platform.
-Every target you didn't build for is an `UnsatisfiedLinkError` for somebody, and the matrix only grows.
+Half of what makes JNI bindings hard to maintain isn't the C glue. It is shipping a compiled shim for each
+platform. Every target you didn't build for is an `UnsatisfiedLinkError` for somebody, and the list only grows.
 
-FFM removes the per-platform *Java* artifact: the glue is ordinary Java, compiled once. What remains is the C
-library, and that is where cross-compilation usually turns into a matrix of OS-specific CI runners, Docker
-images, and hand-assembled sysroots. With Zig as the compiler, that problem shrinks to a `-target` flag.
-Using Zig is a personal preference, not a requirement of FFM: any toolchain that produces the per-platform
-libraries works. It is the one that made the matrix disappear for me.
+FFM removes the per-platform *Java* artifact. The glue is plain Java, compiled once. What remains is the C library.
+Cross-compiling it usually means a pile of OS-specific CI runners, Docker images, and hand-built sysroots. With Zig
+as the compiler, that shrinks to a `-target` flag. Zig is my personal choice, not something FFM needs. Any
+toolchain that builds the per-platform libraries works. Zig is the one that made the pile go away for me.
 
-`zig cc` is a drop-in replacement for `cc` that bundles clang, its own libc, and the headers for every target
-Zig supports, inside the toolchain download itself. `zstd-ffm` skips zstd's build system entirely: the sources
-are vendored as plain `.c`, and the script globs and compiles them directly.
+`zig cc` is a drop-in replacement for `cc`. The Zig download includes clang, its own libc, and the headers for
+every target Zig supports. `zstd-ffm` skips zstd's build system entirely. The sources are copied into the repo as
+plain `.c` files, and the script finds and compiles them directly.
 
 ```bash
 # scripts/build-zstd.sh
@@ -1576,8 +1592,8 @@ SRCS=$(find "$ZSTD_LIB/common" "$ZSTD_LIB/compress" "$ZSTD_LIB/decompress" \
 zig cc -target "$ZIG_TARGET" $CFLAGS -c "$src" -o "$out"
 ```
 
-Once cross-compiling is just a `-target` string, adding a platform is a line in a `case` statement, not a new
-CI runner. `zstd-ffm` maps six classifiers to six Zig target triples:
+Once cross-compiling is just a `-target` string, adding a platform is one line in a `case` statement, not a new CI
+runner. `zstd-ffm` maps six classifiers to six Zig targets:
 
 ```bash
 osx-aarch64)     ZIG_TARGET="aarch64-macos"
@@ -1588,31 +1604,34 @@ windows-x86_64)  ZIG_TARGET="x86_64-windows-gnu"
 windows-aarch64) ZIG_TARGET="aarch64-windows-gnu"
 ```
 
-That last pair is the one that stood out: a working Windows `.dll`, PE export table and all, produced from a
-Linux or macOS runner. No MinGW install, no Wine, no Windows box anywhere in the pipeline.
+The last pair surprised me most: a working Windows `.dll`, export table and all, built on a Linux or macOS runner.
+No MinGW, no Wine, no Windows machine anywhere in the pipeline.
 
-- **The `zig cc` version itself.** A toolchain upgrade changing codegen or its bundled libc between one release
-  and the next is exactly the kind of drift a build matrix is supposed to prevent. Pin the Zig version through
-  the `version` input of `mlugg/setup-zig`, and pin the action itself to a commit SHA rather than a floating
-  tag, for the same reason a `pom.xml` pins dependency versions instead of ranges.
-- **Self-contained inputs.** Compiler, linker, and libc headers all come out of the one Zig download, so the
-  build never reads the host's `/usr/include`, system `gcc`, or sysroot. The inputs are the vendored sources
-  plus a pinned Zig version, on a laptop and on CI alike. That is what lets one job build all six targets, and
-  it is also why the glibc version a Linux build links against belongs to the toolchain rather than to whichever
-  runner image happens to be current. Bit-for-bit identical output is a separate property, and not one this item claims.
+Two things keep that build reproducible:
+
+- **Pin the `zig cc` version.** A new Zig release can change the generated code or the bundled libc. That is
+  exactly the drift a build is supposed to avoid. Pin the Zig version with the `version` input of
+  `mlugg/setup-zig`. Pin the action itself to a commit SHA, not a moving tag. It is the same reason a `pom.xml`
+  pins exact dependency versions, not ranges.
+- **Self-contained inputs.** The compiler, linker, and libc headers all come from the one Zig download. The build
+  never reads the host's `/usr/include`, system `gcc`, or sysroot. The inputs are the copied sources plus a pinned
+  Zig version, on a laptop and on CI alike. That is what lets one job build all six targets. It is also why the
+  glibc version of a Linux build comes from the toolchain, not from whatever runner image is current. Bit-for-bit
+  identical output is a different property, and this item doesn't claim it.
 
 Uber has compiled every line of C/C++ in its Go monorepo with `zig cc`, for both x86_64 and arm64, since
 January 2023.
 
 **Sources and examples**
 
-- All mentioned projects run their native builds under [`mlugg/setup-zig`](https://github.com/mlugg/setup-zig) in GitHub Actions; the classifier matrix is a loop over `-target` strings inside one job, not one job per OS.
+- All three projects run their native builds under [`mlugg/setup-zig`](https://github.com/mlugg/setup-zig) in GitHub Actions. The classifier list is a loop over `-target` strings in one job, not one job per OS.
 - Uber Engineering, [*Bootstrapping Uber's Infrastructure on arm64 with Zig*](https://www.uber.com/us/en/blog/bootstrapping-ubers-infrastructure-on-arm64-with-zig/) (2023).
-- Loris Cro, [*Zig Makes Go Cross Compilation Just Work*](https://dev.to/kristoff/zig-makes-go-cross-compilation-just-work-29ho): the same claim, and title, shows up for Rust and other languages once people reach for `zig cc` as their C toolchain.
+- Loris Cro, [*Zig Makes Go Cross Compilation Just Work*](https://dev.to/kristoff/zig-makes-go-cross-compilation-just-work-29ho): the same claim, with the same title, shows up for Rust and other languages once people use `zig cc` as their C toolchain.
 
 ---
 
 ## Changelog
 
+- **0.9.2**, 24 November 2026: Item 21 moved to a new "Implementation notes" section; fuller context in Items 3, 7 and 17; technical fixes (Items 9, 10, 12, 16, 17); shorter sentences and simpler words throughout.
 - **0.9.1**, 17 November 2026: proposal-notes intro, wording and snippet fixes (Items 3, 4, 7, 10, 12, 14, 18, 19, 21).
 - **0.9**, 22 August 2026: first edition.
