@@ -317,7 +317,7 @@ The parent shape has no match in the C++ STL or in Rust's standard library. The 
 ### Item 4: Free a native pointer exactly once, from any thread {#item-4}
 
 `close()` must run its cleanup exactly once, however many times it is called and from however many threads. All
-three projects ended up with the same small base class before any of them called it a pattern. Here is zstd-ffm's
+three projects ended up with a small base class like this one before any of them called it a pattern. Here is zstd-ffm's
 version, with a constructor check added:
 
 ```java
@@ -357,18 +357,19 @@ public abstract class NativeObject implements AutoCloseable {
 }
 ```
 
-A wrapper is then just a constructor and a `tryClose`. Here is zstd-ffm's digested compression dictionary:
+A wrapper is then just a constructor and a `tryClose`. Here is zstd-ffm's decompression context, without its
+settings and the dictionary reference it also drops ([Item 8](#item-8)):
 
 ```java
-public final class ZstdCompressDictionary extends NativeObject {
+public final class ZstdDecompressContext extends NativeObject {
 
-    public ZstdCompressDictionary(ZstdDictionary dict, ZstdCompressionLevel level) {
-        super(create(dict, level));                             // ZSTD_createCDict, checked for NULL
+    ZstdDecompressContext() {                                   // callers use Zstd.newDecompressContext()
+        super(createNative());                                  // ZSTD_createDCtx, checked for NULL
     }
 
     @Override
     protected void tryClose(MemorySegment ptr) throws Throwable {
-        var _ = (long) Bindings.FREE_CDICT.invokeExact(ptr);   // ZSTD_freeCDict
+        var _ = (long) Bindings.FREE_DCTX.invokeExact(ptr);     // ZSTD_freeDCtx
     }
 }
 ```
@@ -385,7 +386,8 @@ This gives two things that a hand-written `close()` in each wrapper doesn't:
 - **`tryClose` runs exactly once, with a pointer that is known to be non-NULL.** No subclass has to repeat the null check.
 
 `close()` is `final`, and only `tryClose(MemorySegment)` is abstract. So the thread-safety argument is made once,
-here. It doesn't have to be checked again in every subclass.
+here. It doesn't have to be checked again in every subclass. lmdb-ffm does the same. rocksdb-ffm leaves `close()`
+open, because its database overrides it to refuse a close from inside a callback ([Item 7](#item-7)).
 
 Two smaller choices in that snippet:
 
@@ -399,7 +401,7 @@ Two smaller choices in that snippet:
 **Sources and examples**
 
 - [`NativeObject`](https://github.com/dfa1/zstd-ffm/blob/main/zstd/src/main/java/io/github/dfa1/zstd/NativeObject.java), zstd-ffm.
-- [`ZstdCompressDictionary`](https://github.com/dfa1/zstd-ffm/blob/main/zstd/src/main/java/io/github/dfa1/zstd/ZstdCompressDictionary.java), zstd-ffm.
+- [`ZstdDecompressContext`](https://github.com/dfa1/zstd-ffm/blob/main/zstd/src/main/java/io/github/dfa1/zstd/ZstdDecompressContext.java), zstd-ffm.
 
 ### Item 5: Drop the pointer when C takes ownership of it {#item-5}
 
@@ -652,8 +654,8 @@ count, so a `beginTxn()` that races `close()` can slip through.
 `NativeObject` answers one question: how does a wrapper free its own pointer exactly once? It doesn't say what
 happens when a *second* wrapper depends on that pointer without owning it.
 
-zstd-ffm's `ZstdCompressContext#refDictionary` attaches a pre-digested dictionary by reference. Its javadoc says
-so:
+zstd-ffm's `ZstdCompressContext#refDictionary` attaches a pre-digested dictionary by reference. Until
+[PR #119](https://github.com/dfa1/zstd-ffm/pull/119), its javadoc said so:
 
 ```java
 /// The reference is borrowed: `dict` must stay open for as long as this
@@ -667,9 +669,9 @@ fixing mutation gaps that pitest reported in the dictionary tests. The round-tri
 `refDictionary` changed to do nothing. Catching that is exactly what mutation testing is for.
 
 ```java
-// WRONG: closes the dictionary while the context still references it
-ZstdCompressDictionary cdict = new ZstdCompressDictionary(dict);
-ZstdCompressContext cctx = new ZstdCompressContext();
+// WRONG (before PR #119): closes the dictionary while the context still references it
+ZstdCompressDictionary cdict = Zstd.newCompressDictionary(dict);
+ZstdCompressContext cctx = Zstd.newCompressContext();
 cctx.refDictionary(cdict);
 
 cdict.close();          // frees the native cdict — cctx now holds a dangling pointer
@@ -678,8 +680,8 @@ cctx.compress(payload); // SIGSEGV, ZSTD_buildSeqStore+0x280
 
 ```java
 // RIGHT: the dictionary outlives the context that borrows it
-try (ZstdCompressDictionary cdict = new ZstdCompressDictionary(dict);
-     ZstdCompressContext cctx = new ZstdCompressContext()) {
+try (ZstdCompressDictionary cdict = Zstd.newCompressDictionary(dict);
+     ZstdCompressContext cctx = Zstd.newCompressContext()) {
     cctx.refDictionary(cdict);
     cctx.compress(payload);
 }
@@ -700,7 +702,7 @@ opposite fixes:
   kill a context that still works. The fix: repair the reference, not the object.
 
 The second shape is shared ownership: more than one object holds the pointer, and the last to let go frees it.
-`refDictionary` needs exactly that and doesn't have it yet.
+`refDictionary` needed exactly that, and PR #119 added it.
 
 A liveness flag sounds like the obvious fix: check that the dependency is still open right before use, and throw if
 not. It isn't a fix. It only works if the borrower's own thread is the only one that can break the reference.
@@ -717,13 +719,13 @@ private final AtomicInteger refCount = new AtomicInteger(1);   // the constructo
 
 void retain() {
     if (refCount.getAndUpdate(c -> c == 0 ? 0 : c + 1) == 0) {
-        throw new IllegalStateException("dictionary is closed");
+        throw new IllegalStateException("native object is closed");
     }
 }
 
 void release() {
     if (refCount.decrementAndGet() == 0) {
-        freeNative();
+        tryClose(ptr);   // exceptions swallowed, as in NativeObject.close()
     }
 }
 ```
@@ -739,18 +741,20 @@ codebase. And the bookkeeping doesn't go away, it moves. Every path that acquire
 into a leak. That is safer, but it still depends on discipline, just like the child registration in [Item
 6](#item-6).
 
-**One base, three opt-in shapes.** The refcount goes on the class that needs shared ownership. The children `Set`
+**One idea, three opt-in shapes.** The refcount gets its own base class, `NativePointerWithRefCount`, which only
+the two digested dictionaries extend. The children `Set`
 goes on the class that needs to be a parent. Neither goes into `NativeObject` itself. Every plain wrapper extends
 it, and shouldn't carry weight it never uses.
 
-Status: the reproduction above is real. The refcounting is a design, not shipped code. Two documents frame it. One
+Status: the reproduction above is real, from before PR #119. The refcount shipped there. Two documents frame it. One
 is Maurizio Cimadamore's note on why FFM is built around lifetimes rather than pointers. The other is `Arena`'s
 javadoc promise that access after close is always a clean `IllegalStateException`. That promise covers only what
 the arena itself tracks. A pointer that `refDictionary` copies into a C struct is never one of those.
 
 **Sources and examples**
 
-- [`ZstdCompressContext#refDictionary`](https://github.com/dfa1/zstd-ffm/blob/main/zstd/src/main/java/io/github/dfa1/zstd/ZstdCompressContext.java), zstd-ffm: the borrowed-reference contract.
+- [`ZstdCompressContext#refDictionary`](https://github.com/dfa1/zstd-ffm/blob/main/zstd/src/main/java/io/github/dfa1/zstd/ZstdCompressContext.java), zstd-ffm: the borrowed-reference contract, and since PR #119 its four `release()` calls.
+- [`NativePointerWithRefCount`](https://github.com/dfa1/zstd-ffm/blob/main/zstd/src/main/java/io/github/dfa1/zstd/NativePointerWithRefCount.java), zstd-ffm: the shipped refcount.
 - Maurizio Cimadamore, [*Lifetimes in the Foreign Function & Memory API*](https://cr.openjdk.org/~mcimadamore/panama/why_lifetimes.html): a design note from before `Arena`, written when the API still used the name `SegmentScope`. It argues that FFM should be built around lifetimes, not pointers: allocate related resources from one shared scope, so they are freed together. Its examples (an array of C strings sharing its elements' scope, `dlopen`/`dlsym` symbols sharing their library handle's scope) are the JDK's own answer to the parent shape ([Item 6](#item-6)). It doesn't cover many independent borrowers.
 - [`Arena` javadoc, JDK 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/foreign/Arena.html): access after close is always a clean `IllegalStateException`, for a segment the arena itself tracks.
 
@@ -777,7 +781,7 @@ public final class ZstdCompressStream extends NativeObject {
     private final ZstdStreamBuffer in;    // backed by `arena`
     private final ZstdStreamBuffer out;   // backed by `arena`
 
-    public ZstdCompressStream() {
+    ZstdCompressStream() {                // callers use Zstd.newCompressStream()
         super(createCctx());              // NativeObject owns the CCtx pointer, freed by tryClose below
         this.arena = Arena.ofConfined();  // this wrapper's own resource, independent of the pointer above
         this.in = new ZstdStreamBuffer(arena);
@@ -1178,6 +1182,7 @@ biggest win.
 **Sources and examples**
 
 - [`zstd.h`](https://github.com/facebook/zstd/blob/dev/lib/zstd.h), in the comment above `ZSTD_CStreamInSize`.
+- panama-dev thread [*static field record holding downcall MethodHandle*](https://mail.openjdk.org/pipermail/panama-dev/2025-March/020969.html) (March 2025): the JIT treats a field as a constant only when it is both `static` and `final`, and an inlined `invokeExact` leaves no method-handle machinery behind.
 - JMH numbers for the FFM path against `rocksdbjni`: [RocksDB Performance and Zero-Copy](https://dfa1.github.io/articles/rocksdb-performance-and-zero-copy.html).
 
 ### Item 15: Link a downcall as `critical` only if it never blocks and never calls back {#item-15}
@@ -1633,6 +1638,6 @@ January 2023.
 
 ## Changelog
 
-- **0.9.2**, 24 November 2026: Item 21 moved to a new "Implementation notes" section; fuller context in Items 3, 7 and 17; technical fixes (Items 3, 6, 9, 10, 12, 16, 17, 18, 20, 21); shorter sentences and simpler words throughout.
+- **0.9.2**, 24 November 2026: Item 21 moved to a new "Implementation notes" section; fuller context in Items 3, 7 and 17; technical fixes (Items 3, 4, 6, 8, 9, 10, 12, 14, 16, 17, 18, 20, 21); Item 8 updated for the shipped refcount; shorter sentences and simpler words throughout.
 - **0.9.1**, 17 November 2026: proposal-notes intro, wording and snippet fixes (Items 3, 4, 7, 10, 12, 14, 18, 19, 21).
 - **0.9**, 22 August 2026: first edition.
