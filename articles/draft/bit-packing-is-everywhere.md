@@ -1,49 +1,20 @@
-# Bit packing is everywhere
+# Bit Packing Is Everywhere: Java Edition
 
 *28 November 2026*
 
-*A single `long` can hold a timestamp, a disk address or a route through the page tables. This is a quick look at where bit packing shows up, why it keeps paying off, and how to write it in Java, from static helpers to a Valhalla value class.*
+*Sometimes, in discussions with other devs, we joke that there are two kinds of programmers: those who do bit packing and those who don't. I'm in the first group and use it a lot at work. A LinkedIn post[^linkedin] listing three classic examples made me want to write down why it keeps showing up.*
 
 ## One long, several fields
 
-A 64-bit integer can carry several independent fields. Each field gets a fixed range of bits: you read it with a shift and a mask, and write it with a mask and an OR.
+A 64-bit integer can carry several independent fields. Each field gets a fixed range of bits: you read it with a shift and a mask, and write it with a mask and an OR. That removes lookups, saves memory, keeps related data in one cache line, and lets one compare-and-swap update several fields at once.
 
-I use it a lot at work. Sometimes, in discussions with other devs, we joke that there are two kinds of programmers: those who do bit packing and those who don't. A LinkedIn post[^linkedin] listing three classic examples made me want to write down why it keeps showing up. The short version: it removes lookups, saves memory, keeps related data in one cache line, and lets one compare-and-swap update several fields at once.
-
-## Snowflake IDs: time-sortable without coordination
-
-Twitter's Snowflake ID packs a timestamp, a machine id and a counter into 63 bits:
-
-```
-| 1 unused | 41 bits timestamp | 10 bits machine | 12 bits sequence |
-```
-
-The timestamp sits in the high bits, so numeric order is creation order. The machine bits keep nodes from colliding, so nobody has to coordinate, and 12 bits give each machine 4096 IDs per millisecond. The unused top bit keeps the value positive as a signed `long`.
-
-## XFS inode numbers: the number is the address
-
-An XFS inode number encodes where the inode lives on disk:
-
-```
-| allocation group | block within the group | inode within the block |
-```
-
-Shifts and masks give the location, so there is no inode table to search. The field widths come from the geometry mkfs stores in the superblock, which is why large filesystems need the `inode64` mount option: their inode numbers outgrow 32 bits.
-
-## Virtual addresses: a path through the page tables
-
-On x86-64 with 4 KB pages, a 48-bit virtual address is a route through four levels of page tables:
-
-```
-| 9 bits PML4 | 9 bits PDPT | 9 bits PD | 9 bits PT | 12 bits page offset |
-```
-
-Each 9-bit index picks one of 512 8-byte entries, so a table fills exactly one page. The low 12 bits pass through untranslated as the offset. The entries are packed too: a physical frame number next to flags such as present, writable, dirty and NX.
-
-## Same trick, elsewhere
+## Where it shows up
 
 | Format | Layout | What the packing buys |
 |---|---|---|
+| Snowflake ID[^linkedin] | 1 unused bit, 41-bit millisecond timestamp, 10-bit machine id, 12-bit sequence | IDs sort by creation time, and each machine mints 4096 per millisecond with no coordination |
+| XFS inode number[^linkedin] | allocation group, block within the group, inode within the block | the number is the disk address, so there is no inode table to search |
+| x86-64 virtual address[^linkedin] | four 9-bit page-table indices, then a 12-bit page offset | each index picks one of 512 8-byte entries, so a table fills exactly one 4 KB page |
 | IEEE 754 `double` | 1 sign, 11 exponent, 52 fraction bits | positive doubles sort the same as their bits read as a `long` |
 | UTF-8[^utf8] | lead byte starts with `0`, `110`, `1110` or `11110` to give the length; continuation bytes start with `10` | a decoder can resync from any byte |
 | UUIDv7[^uuidv7] | 48-bit Unix millisecond timestamp in the high bits, then version, variant and 74 random bits | Snowflake without machine ids: sortable by time, no coordination |
@@ -142,25 +113,42 @@ Decode with `>>>`, not `>>`. Here the top bit is always zero, but the habit save
 
 ## Give the bits a type with Valhalla
 
-The codec above is a bag of static methods over a raw `long`. Nothing stops you from passing an inode number to `SnowflakeId.machine(...)`: the compiler sees a `long` either way. A wrapper class would fix that, which is the domain-primitive argument from [Your Compiler Is Already Part of Your Security Team](https://dfa1.github.io/articles/your-compiler-is-already-part-of-your-security-team.html), but today it costs a header and a pointer per ID, which is exactly what packing was meant to avoid.
+The codec above is a bag of static methods over raw `long`s. Nothing stops you from passing an inode number to `SnowflakeId.machine(...)`, or from swapping machine and sequence in `encode(millis, sequence, machine)`: the compiler sees `long`s either way. Wrapper classes would fix that, which is the domain-primitive argument from [Your Compiler Is Already Part of Your Security Team](https://dfa1.github.io/articles/your-compiler-is-already-part-of-your-security-team.html), but today each one costs a header and a pointer, which is exactly what packing was meant to avoid.
 
-A value class[^jep401] removes that trade-off:
+Value classes[^jep401] remove that trade-off, for the ID and for each field. A field type owns its range check:
+
+```java
+public value class MachineId {
+    static final int BITS = 10;
+    private final int value;
+
+    public MachineId(int value) {
+        if (value >>> BITS != 0) {
+            throw new IllegalArgumentException("machine out of range: " + value);
+        }
+        this.value = value;
+    }
+
+    public int value() { return value; }
+}
+```
+
+`EpochMillis` (41 bits, backed by a `long`) and `Sequence` (12 bits) have the same shape. The ID then only shifts and masks:
 
 ```java
 public value class SnowflakeId implements Comparable<SnowflakeId> {
-    // same widths, shifts, masks and requireFits as above
+    // same shifts and masks as above
     private final long bits;
 
-    public SnowflakeId(long millis, long machine, long sequence) {
-        requireFits("millis", millis, TIME_MASK);
-        requireFits("machine", machine, MACHINE_MASK);
-        requireFits("sequence", sequence, SEQUENCE_MASK);
-        this.bits = millis << TIME_SHIFT | machine << MACHINE_SHIFT | sequence;
+    public SnowflakeId(EpochMillis millis, MachineId machine, Sequence sequence) {
+        this.bits = millis.value() << TIME_SHIFT
+                  | (long) machine.value() << MACHINE_SHIFT
+                  | sequence.value();
     }
 
-    public long millis()   { return bits >>> TIME_SHIFT; }
-    public long machine()  { return (bits >>> MACHINE_SHIFT) & MACHINE_MASK; }
-    public long sequence() { return bits & SEQUENCE_MASK; }
+    public EpochMillis millis() { return new EpochMillis(bits >>> TIME_SHIFT); }
+    public MachineId machine()  { return new MachineId((int) (bits >>> MACHINE_SHIFT & MACHINE_MASK)); }
+    public Sequence sequence()  { return new Sequence((int) (bits & SEQUENCE_MASK)); }
 
     @Override
     public int compareTo(SnowflakeId that) {
@@ -169,7 +157,7 @@ public value class SnowflakeId implements Comparable<SnowflakeId> {
 }
 ```
 
-The layout stays the same; only the API changes. Without identity, the JVM can keep a `SnowflakeId` in a register on hot paths, and `==` compares the bits. Validation runs once, in the constructor, so every `SnowflakeId` in the program is in range.
+The layout stays the same; only the API changes. Swapping two arguments is now a compile error, and every `MachineId` in the program is in range because the only way to get one is through its constructor. Without identity, the JVM can keep each of these values in a register on hot paths, so the accessors don't have to allocate, and `==` compares the bits.
 
 There's one caveat. Heap flattening has to stay atomic, and 64 bits of payload plus a null flag don't fit in one 64-bit word. A `SnowflakeId[]` as dense as a `long[]` needs null-restricted types, which are still being designed (see [Rethink Domain Primitives with Valhalla](https://dfa1.github.io/articles/rethink-domain-primitives-with-valhalla.html)).
 
@@ -186,8 +174,13 @@ Pack when the layout is stable and the value sits on a hot path or is stored mil
 Bit packing is worth knowing because the same few operations (shift, mask and OR) explain how a kernel finds an inode, how a CPU finds a page, and how a distributed system hands out IDs with no coordination.
 
 [^linkedin]: The [LinkedIn post](https://lnkd.in/p/e4gcNXPD) covers Snowflake IDs, XFS inode numbers and virtual address translation.
+
 [^utf8]: [RFC 3629: UTF-8, a transformation format of ISO 10646](https://www.rfc-editor.org/rfc/rfc3629).
+
 [^uuidv7]: [RFC 9562, section 5.7: UUID Version 7](https://www.rfc-editor.org/rfc/rfc9562#section-5.7).
+
 [^compact-headers]: [JEP 519: Compact Object Headers](https://openjdk.org/jeps/519), a product feature since JDK 25, enabled with `-XX:+UseCompactObjectHeaders`.
+
 [^c-bitfields]: C11, section 6.7.2.1, paragraph 11: "The order of allocation of bit-fields within a unit (high-order to low-order or low-order to high-order) is implementation-defined."
+
 [^jep401]: [JEP 401: Value Classes and Objects](https://openjdk.org/jeps/401), in preview on the Valhalla early-access builds targeting JDK 27.
