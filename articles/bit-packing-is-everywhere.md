@@ -59,6 +59,15 @@ The CAS can still fail and retry under contention, and you can never atomically 
 
 Java has no bitfields, so the discipline has to come from the code. Keep the whole layout in one class, name every width, shift and mask, and fail fast when a field is out of range instead of letting it overwrite its neighbor.
 
+Each shift is the position of a field's lowest bit, and each mask is the field's width in ones:
+
+```
+ 63 | 62 ........... 22 | 21 ......... 12 | 11 ........... 0
+  0 |  millis (41 bits) | machine (10)    | sequence (12)
+                        ^                 ^
+                  TIME_SHIFT = 22   MACHINE_SHIFT = 12
+```
+
 ```java
 public final class SnowflakeId {
     private static final int SEQUENCE_BITS = 12;
@@ -91,6 +100,23 @@ public final class SnowflakeId {
         }
     }
 }
+```
+
+With real numbers, `encode(1000, 5, 7)` shifts each field into place and ORs them together:
+
+```
+millis    1000 << 22  = 0xFA000000
+machine      5 << 12  = 0x00005000
+sequence     7        = 0x00000007
+                   OR = 0xFA005007
+```
+
+Decoding runs the same steps backward: shift the field down to bit 0, then mask off everything above it. `millis` needs no mask, since nothing sits above it.
+
+```
+millis    0xFA005007 >>> 22            = 1000
+machine   (0xFA005007 >>> 12) & 0x3FF  = 5
+sequence  0xFA005007 & 0xFFF           = 7
 ```
 
 The test that matters is the round trip at the boundaries of every field. Each field at its maximum, with the others at zero, catches a field overwriting its neighbor:
