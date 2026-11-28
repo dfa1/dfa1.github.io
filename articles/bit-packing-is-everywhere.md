@@ -2,7 +2,7 @@
 
 *28 November 2026*
 
-*Sometimes, in discussions with other devs, we joke that there are two kinds of programmers: those who do bit packing and those who don't. I'm in the first group and use it a lot at work. A LinkedIn post[^linkedin] listing three classic examples made me want to write down why it keeps showing up.*
+*Sometimes, in discussions with other devs, we joke that there are two kinds of programmers: those who do bit packing and those who don't. A LinkedIn post[^linkedin] listing three classic examples made me want to write down why it keeps showing up.*
 
 ## One long, several fields
 
