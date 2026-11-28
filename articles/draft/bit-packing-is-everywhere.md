@@ -10,17 +10,24 @@ A 64-bit integer can carry several independent fields. Each field gets a fixed r
 
 ## Where it shows up
 
+In a 64-bit word:
+
 | Format | Layout | What the packing buys |
 |---|---|---|
 | Snowflake ID[^linkedin] | 1 unused bit, 41-bit millisecond timestamp, 10-bit machine id, 12-bit sequence | IDs sort by creation time, and each machine mints 4096 per millisecond with no coordination |
 | XFS inode number[^linkedin] | allocation group, block within the group, inode within the block | the number is the disk address, so there is no inode table to search |
 | x86-64 virtual address[^linkedin] | four 9-bit page-table indices, then a 12-bit page offset | each index picks one of 512 8-byte entries, so a table fills exactly one 4 KB page |
 | IEEE 754 `double` | 1 sign, 11 exponent, 52 fraction bits | positive doubles sort the same as their bits read as a `long` |
-| UTF-8[^utf8] | lead byte starts with `0`, `110`, `1110` or `11110` to give the length; continuation bytes start with `10` | a decoder can resync from any byte |
-| UUIDv7[^uuidv7] | 48-bit Unix millisecond timestamp in the high bits, then version, variant and 74 random bits | Snowflake without machine ids: sortable by time, no coordination |
-| IPv4 with CIDR | a `/24` network is the top 24 bits of the address | a subnet check is `(addr & mask) == network` |
-| TCP flags | SYN, ACK, FIN, RST and friends are one bit each in a header byte | the connection-state check is a single mask |
-| Unix permissions | `rwx` for user, group and other, 3 bits each | `0755` is just those bits written in octal |
+
+The same trick at other widths:
+
+| Format | Width | Layout | What the packing buys |
+|---|---|---|---|
+| UTF-8[^utf8] | 8 bits per byte | lead byte starts with `0`, `110`, `1110` or `11110` to give the length; continuation bytes start with `10` | a decoder can resync from any byte |
+| UUIDv7[^uuidv7] | 128 bits | 48-bit Unix millisecond timestamp in the high bits, then version, variant and 74 random bits | Snowflake without machine ids: sortable by time, no coordination |
+| IPv4 with CIDR | 32 bits | a `/24` network is the top 24 bits of the address | a subnet check is `(addr & mask) == network` |
+| TCP flags | 8 bits | SYN, ACK, FIN, RST and friends are one bit each in a header byte | the connection-state check is a single mask |
+| Unix permissions | 12 bits | `rwx` for user, group and other, 3 bits each, plus setuid, setgid and sticky | `0755` is just those bits written in octal |
 
 ## Why it works
 
