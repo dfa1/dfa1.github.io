@@ -118,8 +118,6 @@ void rejectsOutOfRangeFields() {
 }
 ```
 
-Decode with `>>>`, not `>>`. Here the top bit is always zero, but the habit saves you the day a layout uses all 64 bits.
-
 ## Give the bits a type with Valhalla
 
 The codec above is a bag of static methods over raw `long`s. Nothing stops you from passing an inode number to `SnowflakeId.machine(...)`, or from swapping machine and sequence in `encode(millis, sequence, machine)`: the compiler sees `long`s either way. Wrapper classes would fix that (the domain-primitive argument from [Your Compiler Is Already Part of Your Security Team](https://dfa1.github.io/articles/your-compiler-is-already-part-of-your-security-team.html)), but today each one costs a header and a pointer, which is exactly what packing was meant to avoid.
@@ -188,15 +186,14 @@ There's one caveat. Heap flattening has to stay atomic, and 64 bits of payload p
 
 ## When not to pack
 
-Packing buys speed and compactness, and you pay for it in flexibility.
-
-- **Fixed capacity.** Once the 12-bit sequence or the 41-bit timestamp is full, widening it means a format migration.
-- **Opaque values.** A raw `long` in a log tells you nothing unless you also ship a decoder.
-- **Shared layout.** Producers and consumers share an unwritten contract, so keep it in one class and version it if it can ever change.
+Bit packing is worth knowing because the same few operations (shift, mask, and OR) explain how a kernel finds an inode, how a CPU finds a page, and how a distributed system hands out IDs with no coordination.
 
 Pack when the layout is stable and the value sits on a hot path or is stored millions of times. If the data is variable-sized or likely to evolve, a plain object or a proper schema will age better.
 
-Bit packing is worth knowing because the same few operations (shift, mask, and OR) explain how a kernel finds an inode, how a CPU finds a page, and how a distributed system hands out IDs with no coordination.
+Packing buys speed and compactness, and you pay for it in flexibility:
+- **Fixed capacity.** Once the 12-bit sequence or the 41-bit timestamp is full, widening it means a format migration.
+- **Opaque values.** A raw `long` in a log tells you nothing unless you also ship a decoder.
+- **Shared layout.** Producers and consumers share a strict contract, so keep it in one class and version it if it can ever change.
 
 ---
 
