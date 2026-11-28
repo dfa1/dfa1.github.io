@@ -87,20 +87,22 @@ public final class SnowflakeId {
 }
 ```
 
-The test that matters is the round trip at the boundaries of every field:
+The test that matters is the round trip at the boundaries of every field. Each field at its maximum, with the others at zero, catches a field bleeding into its neighbor:
 
 ```java
-@Test
-void roundTripsBoundaryValues() {
-    long[] millis = {0, 1, (1L << 41) - 1};
-    long[] machines = {0, 1, 1023};
-    long[] sequences = {0, 1, 4095};
-    for (long t : millis) for (long m : machines) for (long s : sequences) {
-        long id = SnowflakeId.encode(t, m, s);
-        assertEquals(t, SnowflakeId.millis(id));
-        assertEquals(m, SnowflakeId.machine(id));
-        assertEquals(s, SnowflakeId.sequence(id));
-    }
+@ParameterizedTest
+@CsvSource({
+    "0,             0,    0",
+    "2199023255551, 0,    0",
+    "0,             1023, 0",
+    "0,             0,    4095",
+    "2199023255551, 1023, 4095",
+})
+void roundTripsBoundaryValues(long millis, long machine, long sequence) {
+    long id = SnowflakeId.encode(millis, machine, sequence);
+    assertEquals(millis, SnowflakeId.millis(id));
+    assertEquals(machine, SnowflakeId.machine(id));
+    assertEquals(sequence, SnowflakeId.sequence(id));
 }
 
 @Test
@@ -172,6 +174,8 @@ Packing buys speed and compactness, and you pay for it in flexibility.
 Pack when the layout is stable and the value sits on a hot path or is stored millions of times. If the data is variable-sized or likely to evolve, a plain object or a proper schema will age better.
 
 Bit packing is worth knowing because the same few operations (shift, mask and OR) explain how a kernel finds an inode, how a CPU finds a page, and how a distributed system hands out IDs with no coordination.
+
+---
 
 [^linkedin]: The [LinkedIn post](https://lnkd.in/p/e4gcNXPD) covers Snowflake IDs, XFS inode numbers and virtual address translation.
 
