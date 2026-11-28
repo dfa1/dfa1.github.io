@@ -12,29 +12,28 @@ A 64-bit integer can carry several independent fields. Each field gets a fixed r
 
 In a 64-bit word:
 
-| Format | Layout | What the packing buys |
+| Format | Layout | Benefit |
 |---|---|---|
-| Snowflake ID[^linkedin] | 1 unused bit, 41-bit millisecond timestamp, 10-bit machine ID, 12-bit sequence | IDs sort by creation time, and each machine mints 4096 per millisecond with no coordination |
+| Snowflake ID[^linkedin] | 1 unused bit, 41-bit millisecond timestamp, 10-bit machine ID, 12-bit sequence | IDs sort by creation time, and each machine generates 4096 per millisecond with no coordination |
 | XFS inode number[^linkedin] | allocation group, block within the group, inode within the block | the number is the disk address, so there is no inode table to search |
 | x86-64 virtual address[^linkedin] | four 9-bit page-table indices, then a 12-bit page offset | each index picks one of 512 8-byte entries, so a table fills exactly one 4 KB page |
 | IEEE 754 `double` | 1 sign, 11 exponent, 52 fraction bits | positive doubles sort the same as their bits read as a `long` |
 
 The same trick at other widths:
 
-| Format | Width | Layout | What the packing buys |
+| Format | Width | Layout | Benefit |
 |---|---|---|---|
 | UTF-8[^utf8] | 8 bits per byte | lead byte starts with `0`, `110`, `1110`, or `11110` to give the length; continuation bytes start with `10` | a decoder can resync from any byte |
 | UUIDv7[^uuidv7] | 128 bits | 48-bit Unix millisecond timestamp in the high bits, then version, variant, and 74 random bits | Snowflake without machine IDs: sortable by time, no coordination |
 | IPv4 with CIDR | 32 bits | a `/24` network is the top 24 bits of the address | a subnet check is `(addr & mask) == network` |
-| TCP flags | 8 bits | SYN, ACK, FIN, RST, and friends are one bit each in a header byte | the connection-state check is a single mask |
 | Unix permissions | 12 bits | `rwx` for user, group, and other, 3 bits each, plus setuid, setgid, and sticky | `0755` is just those bits written in octal |
 
 ## Why it works
 
 Four properties explain most of the appeal.
 
-- **No pointer indirection.** When the value is the data, there is nothing to chase. An inode number gives you the disk location and a Snowflake ID gives you its creation time, each without a lookup. This only holds while the information fits in the bits; anything variable-sized still needs a pointer.
-- **Memory.** Every language charges something for keeping fields separate. Take a Snowflake ID stored the obvious way, as a 64-bit timestamp plus two 16-bit fields, compared with the packed 8 bytes:
+- **No pointer indirection.** When the value is the data, there is nothing to dereference. An inode number gives you the disk location and a Snowflake ID gives you its creation time, each without a lookup. This only holds while the information fits in the bits; anything variable-sized still needs a pointer.
+- **Memory.** Every language adds overhead for keeping fields separate. Take a Snowflake ID stored the obvious way, as a 64-bit timestamp plus two 16-bit fields, compared with the packed 8 bytes:
 
   | Language | Separate fields | Packed |
   |---|---|---|
@@ -58,7 +57,7 @@ The CAS can still fail and retry under contention, and you can never atomically 
 
 ## A small Java codec
 
-Java has no bitfields, so the discipline has to come from the code. Keep the whole layout in one class, name every width, shift and mask, and fail fast when a field is out of range instead of letting it bleed into its neighbor.
+Java has no bitfields, so the discipline has to come from the code. Keep the whole layout in one class, name every width, shift and mask, and fail fast when a field is out of range instead of letting it overwrite its neighbor.
 
 ```java
 public final class SnowflakeId {
@@ -94,7 +93,7 @@ public final class SnowflakeId {
 }
 ```
 
-The test that matters is the round trip at the boundaries of every field. Each field at its maximum, with the others at zero, catches a field bleeding into its neighbor:
+The test that matters is the round trip at the boundaries of every field. Each field at its maximum, with the others at zero, catches a field overwriting its neighbor:
 
 ```java
 @ParameterizedTest
@@ -186,14 +185,14 @@ There's one caveat. Heap flattening has to stay atomic, and 64 bits of payload p
 
 ## When not to pack
 
-Bit packing is worth knowing because the same few operations (shift, mask, and OR) explain how a kernel finds an inode, how a CPU finds a page, and how a distributed system hands out IDs with no coordination.
+Bit packing is worth knowing because the same few operations (shift, mask, and OR) explain how a kernel finds an inode, how a CPU finds a page, and how a distributed system generates IDs with no coordination.
 
-Pack when the layout is stable and the value sits on a hot path or is stored millions of times. If the data is variable-sized or likely to evolve, a plain object or a proper schema will age better.
+Pack when the layout is stable and the value sits on a hot path or is stored millions of times. If the data is variable-sized or likely to evolve, a plain object or a proper schema is easier to evolve.
 
-Packing buys speed and compactness, and you pay for it in flexibility:
+Packing gives you speed and compactness at the cost of flexibility:
 - **Fixed capacity.** Once the 12-bit sequence or the 41-bit timestamp is full, widening it means a format migration.
 - **Opaque values.** A raw `long` in a log tells you nothing unless you also ship a decoder.
-- **Shared layout.** Producers and consumers share a strict contract, so keep it in one class and version it if it can ever change.
+- **Shared layout.** Producers and consumers share a strict contract, so keep it in one class. If it can ever change, reserve version bits from day one. The unused sign bit is a poor choice: set it, and every new ID turns negative and sorts before the old ones.
 
 ---
 
