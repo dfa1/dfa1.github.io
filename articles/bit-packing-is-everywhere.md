@@ -2,7 +2,7 @@
 
 *28 November 2026*
 
-*Sometimes, in discussions with other devs, we joke that there are two kinds of programmers: those who do bit packing and those who don't. A LinkedIn post[^linkedin] listing three classic examples made me want to write down why it keeps showing up.*
+*Sometimes, in discussions with other developers, we joke that there are two kinds of programmers: those who do bit packing and those who don't. A LinkedIn post[^linkedin] listing three classic examples made me want to write down why it keeps showing up.*
 
 ## One long, several fields
 
@@ -14,7 +14,7 @@ In a 64-bit word:
 
 | Format | Layout | What the packing buys |
 |---|---|---|
-| Snowflake ID[^linkedin] | 1 unused bit, 41-bit millisecond timestamp, 10-bit machine id, 12-bit sequence | IDs sort by creation time, and each machine mints 4096 per millisecond with no coordination |
+| Snowflake ID[^linkedin] | 1 unused bit, 41-bit millisecond timestamp, 10-bit machine ID, 12-bit sequence | IDs sort by creation time, and each machine mints 4096 per millisecond with no coordination |
 | XFS inode number[^linkedin] | allocation group, block within the group, inode within the block | the number is the disk address, so there is no inode table to search |
 | x86-64 virtual address[^linkedin] | four 9-bit page-table indices, then a 12-bit page offset | each index picks one of 512 8-byte entries, so a table fills exactly one 4 KB page |
 | IEEE 754 `double` | 1 sign, 11 exponent, 52 fraction bits | positive doubles sort the same as their bits read as a `long` |
@@ -23,11 +23,11 @@ The same trick at other widths:
 
 | Format | Width | Layout | What the packing buys |
 |---|---|---|---|
-| UTF-8[^utf8] | 8 bits per byte | lead byte starts with `0`, `110`, `1110` or `11110` to give the length; continuation bytes start with `10` | a decoder can resync from any byte |
-| UUIDv7[^uuidv7] | 128 bits | 48-bit Unix millisecond timestamp in the high bits, then version, variant and 74 random bits | Snowflake without machine ids: sortable by time, no coordination |
+| UTF-8[^utf8] | 8 bits per byte | lead byte starts with `0`, `110`, `1110`, or `11110` to give the length; continuation bytes start with `10` | a decoder can resync from any byte |
+| UUIDv7[^uuidv7] | 128 bits | 48-bit Unix millisecond timestamp in the high bits, then version, variant, and 74 random bits | Snowflake without machine IDs: sortable by time, no coordination |
 | IPv4 with CIDR | 32 bits | a `/24` network is the top 24 bits of the address | a subnet check is `(addr & mask) == network` |
-| TCP flags | 8 bits | SYN, ACK, FIN, RST and friends are one bit each in a header byte | the connection-state check is a single mask |
-| Unix permissions | 12 bits | `rwx` for user, group and other, 3 bits each, plus setuid, setgid and sticky | `0755` is just those bits written in octal |
+| TCP flags | 8 bits | SYN, ACK, FIN, RST, and friends are one bit each in a header byte | the connection-state check is a single mask |
+| Unix permissions | 12 bits | `rwx` for user, group, and other, 3 bits each, plus setuid, setgid, and sticky | `0755` is just those bits written in octal |
 
 ## Why it works
 
@@ -40,11 +40,11 @@ Four properties explain most of the appeal.
   |---|---|---|
   | Java | `record Id(long, short, short)` in an `Id[]`: 24-byte object + 4-byte reference = 28 bytes | 8 bytes in a `long[]` |
   | C, Rust, Go | `struct { uint64_t; uint16_t; uint16_t; }`: 12 bytes of data, padded to 16 | 8 bytes |
-  | Python | `(millis, machine, sequence)` tuple: 72 bytes, plus 32 for the large `int` | 32 bytes as an `int`, 8 in an `array('q')` |
+  | Python | `(millis, machine, sequence)` tuple: 72 bytes, plus 28 to 32 for each `int` above 256 | 36 bytes as an `int`, 8 in an `array('q')` |
 
   The Java figure is measured on JDK 25 (10 million records, 28.09 bytes per element). Compact object headers[^compact-headers] shrink the header to 8 bytes but not this record: padding to 8-byte alignment brings it back to 24. C does have bitfields, and `uint64_t millis:41, machine:10, sequence:12` fits in 8 bytes, but the standard leaves the bit order to the implementation[^c-bitfields], so anything that leaves the process still needs explicit shifts.
 - **Locality.** Several fields in one 8-byte word live in one cache line, so reading all of them costs one memory access, and a dense array keeps more of them in cache.
-- **Atomic updates of several fields.** A compare-and-swap on one 64-bit word is a single instruction, so two fields in that word change together without a lock. The JDK's `ThreadPoolExecutor` does this with an `AtomicInteger` that holds the run state in the top 3 bits and the worker count in the low 29:
+- **Atomic updates of several fields.** A compare-and-swap on one word is a single instruction, so two fields in that word change together without a lock. The JDK's `ThreadPoolExecutor` does this with an `AtomicInteger` that holds the run state in the top 3 bits and the worker count in the low 29:
 
 ```java
 private static final int COUNT_BITS = Integer.SIZE - 3;
@@ -122,7 +122,7 @@ Decode with `>>>`, not `>>`. Here the top bit is always zero, but the habit save
 
 ## Give the bits a type with Valhalla
 
-The codec above is a bag of static methods over raw `long`s. Nothing stops you from passing an inode number to `SnowflakeId.machine(...)`, or from swapping machine and sequence in `encode(millis, sequence, machine)`: the compiler sees `long`s either way. Wrapper classes would fix that, which is the domain-primitive argument from [Your Compiler Is Already Part of Your Security Team](https://dfa1.github.io/articles/your-compiler-is-already-part-of-your-security-team.html), but today each one costs a header and a pointer, which is exactly what packing was meant to avoid.
+The codec above is a bag of static methods over raw `long`s. Nothing stops you from passing an inode number to `SnowflakeId.machine(...)`, or from swapping machine and sequence in `encode(millis, sequence, machine)`: the compiler sees `long`s either way. Wrapper classes would fix that (the domain-primitive argument from [Your Compiler Is Already Part of Your Security Team](https://dfa1.github.io/articles/your-compiler-is-already-part-of-your-security-team.html)), but today each one costs a header and a pointer, which is exactly what packing was meant to avoid.
 
 Value classes[^jep401] remove that trade-off, for the ID and for each field. Each field becomes a nested `value record` that owns its range check, and the ID keeps the same constants:
 
@@ -192,15 +192,15 @@ Packing buys speed and compactness, and you pay for it in flexibility.
 
 - **Fixed capacity.** Once the 12-bit sequence or the 41-bit timestamp is full, widening it means a format migration.
 - **Opaque values.** A raw `long` in a log tells you nothing unless you also ship a decoder.
-- **Everyone must agree on the layout.** Producers and consumers share an unwritten contract, so keep it in one class and version it if it can ever change.
+- **Shared layout.** Producers and consumers share an unwritten contract, so keep it in one class and version it if it can ever change.
 
 Pack when the layout is stable and the value sits on a hot path or is stored millions of times. If the data is variable-sized or likely to evolve, a plain object or a proper schema will age better.
 
-Bit packing is worth knowing because the same few operations (shift, mask and OR) explain how a kernel finds an inode, how a CPU finds a page, and how a distributed system hands out IDs with no coordination.
+Bit packing is worth knowing because the same few operations (shift, mask, and OR) explain how a kernel finds an inode, how a CPU finds a page, and how a distributed system hands out IDs with no coordination.
 
 ---
 
-[^linkedin]: The [LinkedIn post](https://lnkd.in/p/e4gcNXPD) covers Snowflake IDs, XFS inode numbers and virtual address translation.
+[^linkedin]: The [LinkedIn post](https://lnkd.in/p/e4gcNXPD) covers Snowflake IDs, XFS inode numbers, and virtual address translation.
 
 [^utf8]: [RFC 3629: UTF-8, a transformation format of ISO 10646](https://www.rfc-editor.org/rfc/rfc3629).
 
@@ -208,6 +208,6 @@ Bit packing is worth knowing because the same few operations (shift, mask and OR
 
 [^compact-headers]: [JEP 519: Compact Object Headers](https://openjdk.org/jeps/519), a product feature since JDK 25, enabled with `-XX:+UseCompactObjectHeaders`.
 
-[^c-bitfields]: C11, section 6.7.2.1, paragraph 11: "The order of allocation of bit-fields within a unit (high-order to low-order or low-order to high-order) is implementation-defined."
+[^c-bitfields]: C11, section 6.7.2.1, paragraph 11: "The order of allocation of bit-fields within a unit (high-order to low-order or low-order to high-order) is implementation-defined." Even a `uint64_t` bit-field is a compiler extension: paragraph 5 only guarantees `_Bool`, `signed int`, and `unsigned int`, and leaves any other type implementation-defined.
 
 [^jep401]: [JEP 401: Value Classes and Objects](https://openjdk.org/jeps/401), in preview on the Valhalla early-access builds targeting JDK 27.
