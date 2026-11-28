@@ -117,37 +117,47 @@ Decode with `>>>`, not `>>`. Here the top bit is always zero, but the habit save
 
 The codec above is a bag of static methods over raw `long`s. Nothing stops you from passing an inode number to `SnowflakeId.machine(...)`, or from swapping machine and sequence in `encode(millis, sequence, machine)`: the compiler sees `long`s either way. Wrapper classes would fix that, which is the domain-primitive argument from [Your Compiler Is Already Part of Your Security Team](https://dfa1.github.io/articles/your-compiler-is-already-part-of-your-security-team.html), but today each one costs a header and a pointer, which is exactly what packing was meant to avoid.
 
-Value classes[^jep401] remove that trade-off, for the ID and for each field. A field type owns its range check:
-
-```java
-public value class MachineId {
-    static final int BITS = 10;
-    private final int value;
-
-    public MachineId(int value) {
-        if (value >>> BITS != 0) {
-            throw new IllegalArgumentException("machine out of range: " + value);
-        }
-        this.value = value;
-    }
-
-    public int value() { return value; }
-}
-```
-
-`EpochMillis` (41 bits, backed by a `long`) and `Sequence` (12 bits) have the same shape. The ID then only shifts and masks:
+Value classes[^jep401] remove that trade-off, for the ID and for each field. Each field becomes a nested `value record` that owns its range check, and the ID keeps the same constants:
 
 ```java
 public value class SnowflakeId implements Comparable<SnowflakeId> {
-    // same shifts and masks as above
-    private final long bits;
+    private static final int SEQUENCE_BITS = 12;
+    private static final int MACHINE_BITS = 10;
+    private static final int TIME_BITS = 41;
 
-    public SnowflakeId(EpochMillis millis, MachineId machine, Sequence sequence) {
-        this.bits = millis.value() << TIME_SHIFT
-                  | (long) machine.value() << MACHINE_SHIFT
-                  | sequence.value();
+    private static final int MACHINE_SHIFT = SEQUENCE_BITS;
+    private static final int TIME_SHIFT = SEQUENCE_BITS + MACHINE_BITS;
+
+    private static final long SEQUENCE_MASK = (1L << SEQUENCE_BITS) - 1;
+    private static final long MACHINE_MASK = (1L << MACHINE_BITS) - 1;
+    private static final long TIME_MASK = (1L << TIME_BITS) - 1;
+
+    public value record EpochMillis(long value) {
+        public EpochMillis { requireFits("millis", value, TIME_MASK); }
     }
 
+    public value record MachineId(int value) {
+        public MachineId { requireFits("machine", value, MACHINE_MASK); }
+    }
+
+    public value record Sequence(int value) {
+        public Sequence { requireFits("sequence", value, SEQUENCE_MASK); }
+    }
+
+    private final long bits;
+
+    public SnowflakeId(long bits) {
+        requireFits("bits", bits, Long.MAX_VALUE); // the top bit stays zero
+        this.bits = bits;
+    }
+
+    public SnowflakeId(EpochMillis millis, MachineId machine, Sequence sequence) {
+        this(millis.value() << TIME_SHIFT
+             | (long) machine.value() << MACHINE_SHIFT
+             | sequence.value());
+    }
+
+    public long bits()          { return bits; }
     public EpochMillis millis() { return new EpochMillis(bits >>> TIME_SHIFT); }
     public MachineId machine()  { return new MachineId((int) (bits >>> MACHINE_SHIFT & MACHINE_MASK)); }
     public Sequence sequence()  { return new Sequence((int) (bits & SEQUENCE_MASK)); }
@@ -156,10 +166,16 @@ public value class SnowflakeId implements Comparable<SnowflakeId> {
     public int compareTo(SnowflakeId that) {
         return Long.compare(bits, that.bits);
     }
+
+    private static void requireFits(String name, long value, long mask) {
+        if ((value & ~mask) != 0) {
+            throw new IllegalArgumentException(name + " out of range: " + value);
+        }
+    }
 }
 ```
 
-The layout stays the same; only the API changes. Swapping two arguments is now a compile error, and every `MachineId` in the program is in range because the only way to get one is through its constructor. Without identity, the JVM can keep each of these values in a register on hot paths, so the accessors don't have to allocate, and `==` compares the bits.
+The layout stays the same; only the API changes. Swapping two arguments is now a compile error, and every `MachineId` in the program is in range because the only way to get one is through its constructor. The raw-bits constructor and `bits()` are the way in and out of storage and the wire: a `long` read from a database column becomes a `SnowflakeId` after one sign check, with no decoding. Without identity, the JVM can keep each of these values in a register on hot paths, so the accessors don't have to allocate, and `==` compares the bits.
 
 There's one caveat. Heap flattening has to stay atomic, and 64 bits of payload plus a null flag don't fit in one 64-bit word. A `SnowflakeId[]` as dense as a `long[]` needs null-restricted types, which are still being designed (see [Rethink Domain Primitives with Valhalla](https://dfa1.github.io/articles/rethink-domain-primitives-with-valhalla.html)).
 
