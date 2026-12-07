@@ -3,11 +3,10 @@ layout: default
 title: Davide Angelocola
 description: Homepage of Davide Angelocola
 author: Davide Angelocola
+image: /me-1200x1200.jpg
 ---
 
 # Davide Angelocola
-
-![Davide Angelocola](me-400x400.jpg)
 
 ## Who I am
 
