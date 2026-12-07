@@ -7,6 +7,8 @@ author: Davide Angelocola
 
 # Davide Angelocola
 
+![Davide Angelocola](me-400x400.jpg)
+
 ## Who I am
 
 Tech Lead & Senior Software Engineer, focused on distributed systems, data pipelines, and
