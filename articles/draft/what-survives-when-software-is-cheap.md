@@ -4,7 +4,7 @@
 
 *Writing the first version of software is now cheap. That puts one kind of software at risk: the kind one engineer could rebuild over a weekend. I call it weekend-replaceable software.*
 
-A [recent question on LinkedIn](https://lnkd.in/p/e6Mbrkvd) asked what remains as a durable moat when software can be created almost instantly. It offered three hypotheses: hardware, the strongest model, or proprietary data. I admire John A. De Goes, its author, a lot: he created [ZIO](https://zio.dev) and founded [Ziverge](https://ziverge.com).
+A [recent question on LinkedIn](https://lnkd.in/p/e6Mbrkvd) asked what remains as a durable moat when software can be created almost instantly. It offered three hypotheses: hardware, the strongest model, or proprietary data. I admire John A. De Goes, its author, a lot: he created [ZIO](https://zio.dev) and founded [Ziverge](https://ziverge.com). My first answer was a list of the usual moats. Then I looked at what I have been doing in my spare time.
 
 ## John’s three hypotheses
 
@@ -57,6 +57,8 @@ Typical examples:
 - **Thin AI wrappers.** A prompt and a UI on top of someone else’s model.
 
 These products were never hard to build. Their value was that nobody had time to build them. That excuse is gone. A team can now generate an estimation tool that fits its own process exactly, in an afternoon. A generic product loses to one made just for us.
+
+My own libraries started out weekend-replaceable too. What moves them out of that zone is not more code. It is everything in that list, and above all the users who depend on them.
 
 ## What is not weekend-replaceable
 
