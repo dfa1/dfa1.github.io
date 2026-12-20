@@ -26,7 +26,7 @@ All three answers point the same way. The advantage sits outside the code.
 
 Over the last year I rebuilt three existing libraries for the modern JVM:
 
-- **[rocksdbffm](https://github.com/dfa1/rocksdbffm)**, a Java binding for RocksDB that uses FFM instead of JNI. In my benchmarks, reads run about 2× faster than with JNI.
+- **[rocksdbffm](https://github.com/dfa1/rocksdbffm)**, a Java binding for RocksDB that uses FFM instead of JNI. In [my benchmarks](https://dfa1.github.io/articles/rocksdb-performance-and-zero-copy.html), iteration with its zero-copy API runs up to 2× faster than the JNI binding.
 - **[zstd-ffm](https://github.com/dfa1/zstd-ffm)**, the same idea for zstd, with a zero-copy `MemorySegment` API.
 - **[vortex-java](https://github.com/dfa1/vortex-java)**, a pure Java implementation of the Vortex columnar format. The reference implementation is in Rust.
 
@@ -36,7 +36,7 @@ I am not alone. Many engineers now rebuild software just to try a different idea
 
 AI helps a lot. The first version of each library came quickly. But writing code was never the slow part. What took real time came after:
 
-- trying to build a community around them
+- building a community around them, the part I am still working on
 - benchmarks that I could trust
 - CI on Linux and macOS, on x86\_64 and aarch64
 - releases to Maven Central
@@ -47,7 +47,7 @@ That is the work that turns code into something people can depend on. AI made th
 
 ## Weekend-replaceable software
 
-The test is simple. Could one good engineer, with AI tools, rebuild your product over a weekend, well enough for their own team? If yes, your product may be at risk.
+The test is simple. Could one good engineer, with AI tools, rebuild your product over a weekend, well enough for their own team? If yes, your product is at risk.
 
 Typical examples:
 
@@ -58,7 +58,27 @@ Typical examples:
 
 These products were never hard to build. Their value was that nobody had time to build them. That excuse is gone. A team can now generate an estimation tool that fits its own process exactly, in an afternoon. A generic product loses to one made just for us.
 
-My own libraries started out weekend-replaceable too. What moves them out of that zone is not more code. It is everything in that list, and above all the users who depend on them.
+![xkcd 1205: Is It Worth the Time?](https://imgs.xkcd.com/comics/is_it_worth_the_time.png)
+
+*[xkcd 1205](https://xkcd.com/1205/) by Randall Munroe, [CC BY-NC 2.5](https://creativecommons.org/licenses/by-nc/2.5/).*
+
+The comic answers how long you can spend automating a routine task before it costs more time than it saves over five years. Redo the math with a one-minute build, roughly the cost of a prompt today, and almost every cell says yes:
+
+| Time shaved | 50/day | 5/day | Daily | Weekly | Monthly | Yearly |
+|---|---|---|---|---|---|---|
+| 1 second | yes (1 day) | yes (3 hours) | yes (30 minutes) | yes (4 minutes) | even (1 minute) | no (5 seconds) |
+| 5 seconds | yes (5 days) | yes (13 hours) | yes (3 hours) | yes (22 minutes) | yes (5 minutes) | no (25 seconds) |
+| 30 seconds | yes (5 weeks) | yes (3 days) | yes (15 hours) | yes (2 hours) | yes (30 minutes) | yes (2 minutes) |
+| 1 minute | yes (2 months) | yes (6 days) | yes (1 day) | yes (4 hours) | yes (1 hour) | yes (5 minutes) |
+| 5 minutes | yes (11 months) | yes (5 weeks) | yes (6 days) | yes (22 hours) | yes (5 hours) | yes (25 minutes) |
+| 30 minutes | — | yes (6 months) | yes (5 weeks) | yes (5 days) | yes (1 day) | yes (2 hours) |
+| 1 hour | — | yes (1 year) | yes (3 months) | yes (2 weeks) | yes (2 days) | yes (5 hours) |
+| 6 hours | — | — | yes (15 months) | yes (2 months) | yes (2 weeks) | yes (1 day) |
+| 1 day | — | — | — | yes (9 months) | yes (2 months) | yes (5 days) |
+
+Each cell shows whether a one-minute build pays off, and in parentheses the time saved over five years.
+
+My own libraries started out weekend-replaceable too. What moves them out of that zone is not more code. It is everything that took real time, and above all the users who depend on them.
 
 ## What is not weekend-replaceable
 
