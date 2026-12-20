@@ -26,9 +26,9 @@ All three answers point the same way. The advantage sits outside the code.
 
 Over the last year I rebuilt three existing libraries for the modern JVM:
 
-- **rocksdbffm**, a Java binding for RocksDB that uses FFM instead of JNI. In my benchmarks, reads run about 2× faster than with JNI.
-- **zstd-ffm**, the same idea for zstd, with a zero-copy `MemorySegment` API.
-- **vortex-java**, a pure Java implementation of the Vortex columnar format. The reference implementation is in Rust.
+- **[rocksdbffm](https://github.com/dfa1/rocksdbffm)**, a Java binding for RocksDB that uses FFM instead of JNI. In my benchmarks, reads run about 2× faster than with JNI.
+- **[zstd-ffm](https://github.com/dfa1/zstd-ffm)**, the same idea for zstd, with a zero-copy `MemorySegment` API.
+- **[vortex-java](https://github.com/dfa1/vortex-java)**, a pure Java implementation of the Vortex columnar format. The reference implementation is in Rust.
 
 None of these had to exist. Each one started as a way to test an angle. What does FFM change compared to JNI? Can Java read Vortex without native code?
 
