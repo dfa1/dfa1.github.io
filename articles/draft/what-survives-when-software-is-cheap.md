@@ -4,7 +4,7 @@
 
 *Writing the first version of software is now cheap. That puts one kind of software at risk: the kind one engineer could rebuild over a weekend. I call it weekend-replaceable software.*
 
-A [recent question on LinkedIn](https://lnkd.in/p/e6Mbrkvd) asked what remains as a durable moat when software can be created almost instantly. It offered three hypotheses (hardware, the strongest model, proprietary data) and a fourth view: taste and competence. I admire John A. De Goes, its author, a lot: he created [ZIO](https://zio.dev) and founded [Ziverge](https://ziverge.com). My first answer was a list of the usual moats. Then I looked at what I have been doing in my spare time, and I remembered an old xkcd:
+A [recent question on LinkedIn](https://www.linkedin.com/posts/jdegoes_in-a-world-where-software-can-be-created-share-7540062674806636545-bAGJ/) asked what remains as a durable moat when software can be created almost instantly. It offered three hypotheses (hardware, the strongest model, proprietary data) and a fourth view: taste and competence. I admire John A. De Goes, its author, a lot: he created [ZIO](https://zio.dev) and founded [Ziverge](https://ziverge.com). My first answer was a list of the usual moats. Then I looked at what I have been doing in my spare time, and I remembered an old xkcd:
 
 ![xkcd 1205: Is It Worth the Time?](https://imgs.xkcd.com/comics/is_it_worth_the_time.png)
 
@@ -28,7 +28,7 @@ The comic asks how long you can spend automating a routine task before it costs 
 
 **4. Taste and competence.** Some argue that traditional moats are disappearing entirely, and that the only edge left is high taste and high competence. It is real but temporary: you win customers with better judgment and execution, and lose them the moment that edge slips.
 
-*My answer:* agreed on taste, not on temporary. Taste alone is fragile because it lives in a few heads. It lasts when it turns into [what I list below](#what-is-not-weekend-replaceable): operations knowledge, trust, a system of record. Judgment is how you get there, not where you stay.
+*My answer:* agreed on taste, not on temporary. Taste alone is fragile because it lives in a few heads. It lasts when it gets built into processes, defaults and a [system of record](#what-is-not-weekend-replaceable), so it no longer depends on those heads. Judgment is how you get there, not where you stay.
 
 All four answers point the same way. The advantage sits outside the code.
 
@@ -68,7 +68,7 @@ Typical examples:
 - **Small utilities.** Converters, formatters, simple trackers, status pages.
 - **Thin AI wrappers.** A prompt and a UI on top of someone else’s model.
 
-These products were never hard to build. Their value was that nobody had time to build them. That excuse is gone. A team can now generate an estimation tool that fits its own process exactly, in an afternoon. A generic product loses to one made just for us.
+These products were never hard to build. Their value was that nobody had time to build them. That excuse is gone. A team can now generate an estimation tool that fits its own process exactly, in an afternoon. A generic product loses to one made just for us. Some will survive anyway, through distribution or network effects: the tool bundled into a suite everyone already pays for, or the one every partner already uses. Not through their code.
 
 My own libraries started out weekend-replaceable too. What moves them out of that zone is not more code. It is what AI cannot compress: time, trust and the users who depend on them.
 
@@ -86,6 +86,8 @@ Nobody replaces a payment system, a hospital system or a tax engine with a weeke
 6. **Distribution.** Whoever already has the customers and the sales channels. Cheap code helps incumbents ship faster too.
 7. **Network effects.** Marketplaces, shared standards and ecosystems. The value comes from the other users, not the code.
 
+Two ideas carry the rest: being the system of record, and being the one who answers when it breaks. People, trust and operational learning grow around the place where the real data and the real decisions live, and around whoever is accountable for them. A weekend build can copy the features. It cannot take over that accountability.
+
 ## Deciding what to keep
 
-Cheap code is great for exploration. I can test five angles in a day instead of arguing about one. The skill that matters now is judgment: which experiments to delete, and which to turn into something people can depend on.
+Cheap code is great for exploration. I can test five angles in a day instead of arguing about one. The scarce skill is deciding which experiments to delete, and which to turn into something people can depend on.
